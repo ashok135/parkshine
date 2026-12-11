@@ -1,0 +1,312 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum UserRole {
+  CUSTOMER
+  STAFF
+  ADMIN
+}
+
+enum BookingStatus {
+  PENDING
+  CONFIRMED
+  ASSIGNED
+  IN_PROGRESS
+  AWAITING_PAYMENT
+  COMPLETED
+  CANCELLED
+  REJECTED
+}
+
+enum PhotoType {
+  BEFORE
+  AFTER
+}
+
+enum PaymentMethod {
+  UPI
+  CASH
+  RAZORPAY
+}
+
+enum PaymentStatus {
+  PENDING
+  PAID
+  FAILED
+  REFUNDED
+}
+
+model Organization {
+  id        String   @id @default(cuid())
+  name      String
+  slug      String   @unique
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  locations Location[]
+  services  Service[]
+
+  @@map("organizations")
+}
+
+model Location {
+  id             String   @id @default(cuid())
+  organizationId String
+  name           String
+  slug           String   @unique
+  address        String
+  timezone       String   @default("Asia/Kolkata")
+  isActive       Boolean  @default(true)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  schedules    LocationSchedule[]
+  parkingBays  ParkingBay[]
+  bookings     Booking[]
+  staffUsers   User[]             @relation("UserLocation")
+
+  @@index([organizationId])
+  @@index([isActive])
+  @@map("locations")
+}
+
+model LocationSchedule {
+  id                    String   @id @default(cuid())
+  locationId            String
+  dayOfWeek             Int // 0 = Sunday, 1 = Monday, ..., 6 = Saturday
+  isOpen                Boolean  @default(true)
+  openTime              String // "09:30" (24h HH:mm in location timezone)
+  closeTime             String // "18:30" (24h HH:mm in location timezone)
+  slotIntervalMinutes   Int      @default(30)
+  bufferMinutes         Int      @default(10)
+  maxConcurrentBookings Int      @default(2)
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+
+  location Location @relation(fields: [locationId], references: [id], onDelete: Cascade)
+
+  @@unique([locationId, dayOfWeek])
+  @@map("location_schedules")
+}
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  phone        String?  @unique
+  name         String
+  passwordHash String
+  role         UserRole @default(CUSTOMER)
+  locationId   String?
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  location         Location?              @relation("UserLocation", fields: [locationId], references: [id], onDelete: SetNull)
+  vehicles         Vehicle[]
+  bookings         Booking[]              @relation("CustomerBookings")
+  staffAssignments StaffAssignment[]      @relation("AssignedStaff")
+  assignmentsMade  StaffAssignment[]      @relation("AssignedBy")
+  uploadedPhotos   BookingPhoto[]         @relation("PhotoUploader")
+  statusChanges    BookingStatusHistory[] @relation("StatusChangedBy")
+  auditLogs        AuditLog[]             @relation("AuditActor")
+
+  @@index([role])
+  @@index([locationId])
+  @@map("users")
+}
+
+model Vehicle {
+  id                 String   @id @default(cuid())
+  userId             String
+  registrationNumber String
+  make               String?
+  model              String?
+  color              String?
+  vehicleType        String   @default("HATCHBACK")
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  user     User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  bookings Booking[]
+
+  @@unique([userId, registrationNumber])
+  @@index([userId])
+  @@map("vehicles")
+}
+
+model ParkingBay {
+  id         String   @id @default(cuid())
+  locationId String
+  code       String
+  level      String?
+  zone       String?
+  isActive   Boolean  @default(true)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  location Location  @relation(fields: [locationId], references: [id], onDelete: Cascade)
+  bookings Booking[]
+
+  @@unique([locationId, code])
+  @@index([locationId])
+  @@map("parking_bays")
+}
+
+model Service {
+  id              String   @id @default(cuid())
+  organizationId  String
+  name            String
+  slug            String   @unique
+  description     String?
+  pricePaise      Int
+  durationMinutes Int
+  isRecurringPlan Boolean  @default(false)
+  washesPerMonth  Int?
+  isActive        Boolean  @default(true)
+  sortOrder       Int      @default(0)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  bookings     Booking[]
+
+  @@index([organizationId, isActive])
+  @@map("services")
+}
+
+model Booking {
+  id                 String        @id @default(cuid())
+  bookingCode        String        @unique
+  idempotencyKey     String?       @unique
+  accessTokenHash    String
+  parentBookingId    String?
+  customerId         String
+  locationId         String
+  serviceId          String
+  vehicleId          String
+  parkingBayId       String?
+  bayLabel           String?
+  scheduledStart     DateTime
+  scheduledEnd       DateTime
+  status             BookingStatus @default(PENDING)
+  pricePaise         Int
+  notes              String?
+  cancellationReason String?
+  createdAt          DateTime      @default(now())
+  updatedAt          DateTime      @updatedAt
+
+  parentBooking Booking?               @relation("MonthlySeries", fields: [parentBookingId], references: [id], onDelete: SetNull)
+  childBookings Booking[]              @relation("MonthlySeries")
+  customer      User                   @relation("CustomerBookings", fields: [customerId], references: [id], onDelete: Restrict)
+  location      Location               @relation(fields: [locationId], references: [id], onDelete: Restrict)
+  service       Service                @relation(fields: [serviceId], references: [id], onDelete: Restrict)
+  vehicle       Vehicle                @relation(fields: [vehicleId], references: [id], onDelete: Restrict)
+  parkingBay    ParkingBay?            @relation(fields: [parkingBayId], references: [id], onDelete: SetNull)
+  assignment    StaffAssignment?
+  photos        BookingPhoto[]
+  payments      Payment[]
+  statusHistory BookingStatusHistory[]
+
+  @@index([parentBookingId])
+  @@index([customerId, createdAt])
+  @@index([locationId, scheduledStart, scheduledEnd])
+  @@index([locationId, status])
+  @@index([status])
+  @@map("bookings")
+}
+
+model StaffAssignment {
+  id           String   @id @default(cuid())
+  bookingId    String   @unique
+  staffId      String
+  assignedById String?
+  assignedAt   DateTime @default(now())
+  notes        String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  booking    Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  staff      User    @relation("AssignedStaff", fields: [staffId], references: [id], onDelete: Restrict)
+  assignedBy User?   @relation("AssignedBy", fields: [assignedById], references: [id], onDelete: SetNull)
+
+  @@index([staffId])
+  @@map("staff_assignments")
+}
+
+model BookingPhoto {
+  id           String    @id @default(cuid())
+  bookingId    String
+  uploadedById String
+  type         PhotoType
+  url          String
+  caption      String?
+  createdAt    DateTime  @default(now())
+
+  booking    Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  uploadedBy User    @relation("PhotoUploader", fields: [uploadedById], references: [id], onDelete: Restrict)
+
+  @@index([bookingId, type])
+  @@map("booking_photos")
+}
+
+model Payment {
+  id           String        @id @default(cuid())
+  bookingId    String
+  amountPaise  Int
+  method       PaymentMethod
+  status       PaymentStatus @default(PENDING)
+  providerRef  String?
+  paidAt       DateTime?
+  recordedById String?
+  notes        String?
+  createdAt    DateTime      @default(now())
+  updatedAt    DateTime      @updatedAt
+
+  booking Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+
+  @@index([bookingId])
+  @@index([status])
+  @@index([providerRef])
+  @@map("payments")
+}
+
+model BookingStatusHistory {
+  id          String         @id @default(cuid())
+  bookingId   String
+  fromStatus  BookingStatus?
+  toStatus    BookingStatus
+  changedById String?
+  reason      String?
+  createdAt   DateTime       @default(now())
+
+  booking   Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  changedBy User?   @relation("StatusChangedBy", fields: [changedById], references: [id], onDelete: SetNull)
+
+  @@index([bookingId, createdAt])
+  @@map("booking_status_history")
+}
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  actorId    String?
+  action     String
+  entityType String
+  entityId   String
+  metadata   Json?
+  ipAddress  String?
+  createdAt  DateTime @default(now())
+
+  actor User? @relation("AuditActor", fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([entityType, entityId])
+  @@index([actorId, createdAt])
+  @@index([createdAt])
+  @@map("audit_logs")
+}
