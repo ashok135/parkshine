@@ -27,6 +27,10 @@ const scheduleItemSchema = z.object({
 const patchSchedulesSchema = z.union([
   z.object({
     locationId: z.string().trim().min(1),
+    autoAssignStaff: z.boolean(),
+  }),
+  z.object({
+    locationId: z.string().trim().min(1),
     schedules: z.array(scheduleItemSchema.extend({ dayOfWeek: z.number().int().min(0).max(6) })).min(1),
   }),
   scheduleItemSchema.extend({
@@ -74,6 +78,27 @@ export async function PATCH(request: NextRequest) {
     }
 
     const ipAddress = getClientIp(request);
+
+    if ("autoAssignStaff" in parsed.data) {
+      const { locationId, autoAssignStaff } = parsed.data;
+      const updatedLocation = await prisma.location.update({
+        where: { id: locationId },
+        data: { autoAssignStaff },
+        select: { id: true, name: true, autoAssignStaff: true },
+      });
+
+      await logAudit({
+        actorId: admin.id,
+        action: "LOCATION_AUTO_ASSIGN_UPDATED",
+        entityType: "LOCATION",
+        entityId: updatedLocation.id,
+        metadata: { autoAssignStaff: updatedLocation.autoAssignStaff },
+        ipAddress,
+      });
+
+      invalidateLocationCache();
+      return NextResponse.json({ data: { location: updatedLocation } });
+    }
 
     if ("schedules" in parsed.data) {
       const { locationId, schedules } = parsed.data;

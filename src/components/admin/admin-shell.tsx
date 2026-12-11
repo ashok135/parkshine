@@ -16,6 +16,7 @@ import {
   Users,
   X,
 } from "lucide-react";
+import { LiveAlertsPoller } from "@/components/shared/live-alerts-poller";
 
 interface AdminShellProps {
   userName: string;
@@ -201,14 +202,21 @@ export function AdminShell({ userName, userEmail, children }: AdminShellProps) {
           <Link href="/admin" className="text-sm font-bold text-brand">
             ParkShine Admin
           </Link>
-          <Link
-            href="/"
-            className="inline-flex items-center gap-1 rounded-lg bg-brand-soft px-2.5 py-1.5 text-xs font-semibold text-brand transition-colors hover:bg-brand-soft/80"
-          >
-            <span>Booking Site</span>
-            <ExternalLink className="h-3 w-3" />
-          </Link>
+          <div className="flex items-center gap-2">
+            <LiveAlertsPoller role="ADMIN" />
+            <Link
+              href="/"
+              className="inline-flex items-center gap-1 rounded-lg bg-brand-soft px-2.5 py-1.5 text-xs font-semibold text-brand transition-colors hover:bg-brand-soft/80"
+            >
+              <span>Booking Site</span>
+              <ExternalLink className="h-3 w-3" />
+            </Link>
+          </div>
         </header>
+
+        <div className="hidden lg:flex items-center justify-end border-b border-border bg-surface/80 px-8 py-2.5">
+          <LiveAlertsPoller role="ADMIN" />
+        </div>
 
         <main
           id="main-content"

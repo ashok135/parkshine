@@ -36,6 +36,7 @@ interface LocationWithSchedules {
   name: string;
   slug: string;
   address: string;
+  autoAssignStaff?: boolean;
   schedules: ScheduleRow[];
 }
 
@@ -207,6 +208,49 @@ export function SchedulesManager() {
     }
   }
 
+  const [togglingAutoAssign, setTogglingAutoAssign] = useState(false);
+
+  const selectedLocation =
+    locations.find((l) => l.id === selectedLocationId) ?? locations[0] ?? null;
+
+  async function handleToggleAutoAssign() {
+    if (!selectedLocation) return;
+    const nextValue = !selectedLocation.autoAssignStaff;
+    setTogglingAutoAssign(true);
+    setError(null);
+    setFeedback(null);
+    try {
+      const res = await fetch("/api/admin/schedules", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          locationId: selectedLocation.id,
+          autoAssignStaff: nextValue,
+        }),
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok) {
+        throw new Error(json?.error?.message ?? "Failed to update auto-assign.");
+      }
+      setLocations((prev) =>
+        prev.map((l) =>
+          l.id === selectedLocation.id ? { ...l, autoAssignStaff: nextValue } : l
+        )
+      );
+      setFeedback(
+        nextValue
+          ? "Auto-Assign Free Staff enabled. New bookings will automatically assign a free specialist & alert them."
+          : "Auto-Assign Free Staff disabled. Admin will assign bookings manually."
+      );
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to update auto-assign."
+      );
+    } finally {
+      setTogglingAutoAssign(false);
+    }
+  }
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -240,6 +284,38 @@ export function SchedulesManager() {
           </button>
         </div>
       </div>
+
+      {selectedLocation && (
+        <div className="flex flex-col gap-3 rounded-xl border border-border bg-surface p-4 shadow-card sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <p className="text-sm font-bold text-foreground">
+              Auto-Assign Free Staff ({selectedLocation.name})
+            </p>
+            <p className="mt-0.5 text-xs text-muted">
+              When enabled, new bookings automatically assign an available staff
+              member for that time slot and send them a WhatsApp/live alert.
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={Boolean(selectedLocation.autoAssignStaff)}
+            disabled={togglingAutoAssign}
+            onClick={handleToggleAutoAssign}
+            className={`inline-flex shrink-0 items-center gap-2 rounded-lg px-4 py-2 text-xs font-bold transition-colors disabled:opacity-60 ${
+              selectedLocation.autoAssignStaff
+                ? "bg-success text-white"
+                : "border border-border bg-surface-muted text-foreground hover:bg-background"
+            }`}
+          >
+            {togglingAutoAssign
+              ? "Updating..."
+              : selectedLocation.autoAssignStaff
+                ? "Auto-Assign: ON"
+                : "Auto-Assign: OFF"}
+          </button>
+        </div>
+      )}
 
       {error && (
         <div

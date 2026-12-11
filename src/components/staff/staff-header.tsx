@@ -4,6 +4,7 @@ import { useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { LogOut } from "lucide-react";
+import { LiveAlertsPoller } from "@/components/shared/live-alerts-poller";
 
 interface StaffHeaderProps {
   staffName: string;
@@ -72,16 +73,19 @@ export function StaffHeader({ staffName }: StaffHeaderProps) {
           </div>
         </Link>
 
-        <button
-          type="button"
-          onClick={handleLogout}
-          disabled={signingOut}
-          className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl border border-border bg-surface px-3 text-xs font-semibold text-muted transition-all duration-150 hover:border-border-strong hover:bg-surface-muted hover:text-foreground active:scale-[0.985] disabled:opacity-50"
-          aria-label="Sign out"
-        >
-          <LogOut className="h-4 w-4" aria-hidden="true" />
-          <span>{signingOut ? "Signing out..." : "Sign out"}</span>
-        </button>
+        <div className="flex items-center gap-2">
+          <LiveAlertsPoller role="STAFF" />
+          <button
+            type="button"
+            onClick={handleLogout}
+            disabled={signingOut}
+            className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl border border-border bg-surface px-3 text-xs font-semibold text-muted transition-all duration-150 hover:border-border-strong hover:bg-surface-muted hover:text-foreground active:scale-[0.985] disabled:opacity-50"
+            aria-label="Sign out"
+          >
+            <LogOut className="h-4 w-4" aria-hidden="true" />
+            <span>{signingOut ? "Signing out..." : "Sign out"}</span>
+          </button>
+        </div>
       </div>
     </header>
   );

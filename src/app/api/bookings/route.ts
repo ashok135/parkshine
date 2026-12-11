@@ -204,6 +204,9 @@ export async function POST(request: NextRequest) {
           : ""
       }`;
 
+      const scheduledAtIst = formatIstDateTime(result.booking.scheduledStart);
+      const amountInr = formatInrFromPaise(result.booking.pricePaise);
+
       void sendNotification({
         event: "BOOKING_CONFIRMED",
         recipientPhone: data.mobile,
@@ -211,15 +214,47 @@ export async function POST(request: NextRequest) {
         bookingCode: result.booking.bookingCode,
         locationName,
         serviceName,
-        scheduledAtIst: formatIstDateTime(result.booking.scheduledStart),
-        amountInr: formatInrFromPaise(result.booking.pricePaise),
+        scheduledAtIst,
+        amountInr,
+        staffName: result.assignedStaff?.name,
         trackingUrl,
       }).catch((notifyError) => {
         console.error(
-          "[POST /api/bookings] Notification dispatch failed:",
+          "[POST /api/bookings] Customer notification failed:",
           notifyError
         );
       });
+
+      if (result.assignedStaff?.phone) {
+        void sendNotification({
+          event: "STAFF_JOB_ALERT",
+          recipientPhone: result.assignedStaff.phone,
+          staffName: result.assignedStaff.name,
+          bookingCode: result.booking.bookingCode,
+          locationName,
+          serviceName,
+          scheduledAtIst,
+          trackingUrl: `${request.nextUrl.origin}/staff/jobs/${result.booking.id}`,
+        }).catch((err) => {
+          console.error("[POST /api/bookings] Staff notification failed:", err);
+        });
+      }
+
+      const adminPhoneEnv = process.env.ADMIN_ALERT_PHONE?.trim();
+      if (adminPhoneEnv) {
+        void sendNotification({
+          event: "ADMIN_BOOKING_ALERT",
+          recipientPhone: adminPhoneEnv,
+          bookingCode: result.booking.bookingCode,
+          locationName,
+          serviceName,
+          scheduledAtIst,
+          staffName: result.assignedStaff?.name,
+          trackingUrl: `${request.nextUrl.origin}/admin/bookings/${result.booking.id}`,
+        }).catch((err) => {
+          console.error("[POST /api/bookings] Admin notification failed:", err);
+        });
+      }
     }
 
     const response = NextResponse.json(

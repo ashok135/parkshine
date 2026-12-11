@@ -55,6 +55,11 @@ export interface CreateBookingResult {
   deduplicated: boolean;
   locationName?: string;
   serviceName?: string;
+  assignedStaff?: {
+    id: string;
+    name: string;
+    phone: string | null;
+  } | null;
 }
 
 const BOOKING_CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
@@ -407,6 +412,69 @@ export async function createBooking(
           const primarySlot = occurrenceSlots[0];
           const primaryCode = await generateUniqueBookingCode(tx);
 
+          // Auto-assign a free staff member if enabled on the location
+          let autoAssignedStaff: {
+            id: string;
+            name: string;
+            phone: string | null;
+          } | null = null;
+
+          if (location.autoAssignStaff) {
+            const primarySchedule = location.schedules.find(
+              (s) => s.dayOfWeek === getIstDayOfWeek(primarySlot.dateStr)
+            );
+            const bufferMs = (primarySchedule?.bufferMinutes ?? 10) * 60_000;
+            const slotBufferEnd = new Date(
+              primarySlot.scheduledEnd.getTime() + bufferMs
+            );
+            const windowStartCheck = new Date(
+              primarySlot.scheduledStart.getTime() - bufferMs
+            );
+
+            const activeStaff = await tx.user.findMany({
+              where: {
+                locationId: location.id,
+                role: UserRole.STAFF,
+                isActive: true,
+              },
+              select: {
+                id: true,
+                name: true,
+                phone: true,
+                staffAssignments: {
+                  where: {
+                    booking: {
+                      status: {
+                        notIn: [BookingStatus.CANCELLED, BookingStatus.REJECTED],
+                      },
+                      scheduledStart: { lt: slotBufferEnd },
+                      scheduledEnd: { gt: windowStartCheck },
+                    },
+                  },
+                  select: {
+                    id: true,
+                  },
+                },
+              },
+              orderBy: { createdAt: "asc" },
+            });
+
+            const freeStaff = activeStaff.find(
+              (s) => s.staffAssignments.length === 0
+            );
+            if (freeStaff) {
+              autoAssignedStaff = {
+                id: freeStaff.id,
+                name: freeStaff.name,
+                phone: freeStaff.phone,
+              };
+            }
+          }
+
+          const initialStatus = autoAssignedStaff
+            ? BookingStatus.ASSIGNED
+            : BookingStatus.CONFIRMED;
+
           const primaryBooking = await tx.booking.create({
             data: {
               bookingCode: primaryCode,
@@ -421,21 +489,33 @@ export async function createBooking(
               bayLabel,
               scheduledStart: primarySlot.scheduledStart,
               scheduledEnd: primarySlot.scheduledEnd,
-              status: BookingStatus.CONFIRMED,
+              status: initialStatus,
               pricePaise: service.pricePaise,
               notes: input.notes?.trim() || null,
             },
           });
 
+          if (autoAssignedStaff) {
+            await tx.staffAssignment.create({
+              data: {
+                bookingId: primaryBooking.id,
+                staffId: autoAssignedStaff.id,
+                assignedById: autoAssignedStaff.id,
+              },
+            });
+          }
+
           await tx.bookingStatusHistory.create({
             data: {
               bookingId: primaryBooking.id,
               fromStatus: null,
-              toStatus: BookingStatus.CONFIRMED,
+              toStatus: initialStatus,
               changedById: customer.id,
-              reason: service.isRecurringPlan
-                ? "Monthly plan booking confirmed (occurrence 1 of 4)"
-                : "Booking confirmed",
+              reason: autoAssignedStaff
+                ? `Booking confirmed & auto-assigned to ${autoAssignedStaff.name}`
+                : service.isRecurringPlan
+                  ? "Monthly plan booking confirmed (occurrence 1 of 4)"
+                  : "Booking confirmed",
             },
           });
 
@@ -504,6 +584,7 @@ export async function createBooking(
             deduplicated: false,
             locationName: location.name,
             serviceName: service.name,
+            assignedStaff: autoAssignedStaff,
           };
         },
         {

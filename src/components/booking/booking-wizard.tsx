@@ -607,7 +607,7 @@ export function BookingWizard({
   }
 
   const inputBaseClass =
-    "mt-1.5 w-full rounded-xl border border-border bg-background px-3.5 py-2.5 text-sm text-foreground placeholder:text-muted-light transition-colors focus:border-brand focus:outline-none focus:ring-2 focus:ring-brand/20";
+    "mt-1.5 h-11 w-full rounded-xl border border-border-strong/70 bg-surface px-3.5 text-sm font-medium text-foreground placeholder:text-muted-light/80 shadow-xs transition-all focus:border-brand focus:outline-none focus:ring-3 focus:ring-brand/15";
 
   // Confirmation View
   if (confirmation) {
@@ -1019,14 +1019,23 @@ export function BookingWizard({
 
       {/* STEP 2: Vehicle + Parking + Service (All-in-One) */}
       {step === 2 && (
-        <div className="rounded-2xl border border-border bg-surface p-5 shadow-card sm:p-6 space-y-6">
+        <div className="rounded-2xl border border-border bg-surface p-6 shadow-card sm:p-8 space-y-8">
           {/* Section A: Vehicle */}
           <div>
-            <div className="flex items-center gap-2">
-              <Car className="h-4 w-4 text-brand" aria-hidden="true" />
-              <h2 className="text-base font-bold text-foreground">
-                1. Vehicle Details
-              </h2>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-brand-soft text-brand">
+                  <Car className="h-4 w-4" aria-hidden="true" />
+                </span>
+                <div>
+                  <h2 className="text-base font-bold tracking-tight text-foreground">
+                    Vehicle Details
+                  </h2>
+                  <p className="text-xs text-muted">
+                    Select a saved car or enter details once.
+                  </p>
+                </div>
+              </div>
             </div>
 
             {customerProfile && customerProfile.vehicles.length > 0 && (
@@ -1171,10 +1180,17 @@ export function BookingWizard({
           {/* Section B: Parking Bay */}
           <div>
             <div className="flex items-center gap-2">
-              <MapPin className="h-4 w-4 text-brand" aria-hidden="true" />
-              <h2 className="text-base font-bold text-foreground">
-                2. Parking Bay at {location.name}
-              </h2>
+              <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-brand-soft text-brand">
+                <MapPin className="h-4 w-4" aria-hidden="true" />
+              </span>
+              <div>
+                <h2 className="text-base font-bold tracking-tight text-foreground">
+                  Parking Bay at {location.name}
+                </h2>
+                <p className="text-xs text-muted">
+                  Helps our specialist find your car quickly.
+                </p>
+              </div>
             </div>
 
             <div className="mt-3">
@@ -1240,10 +1256,17 @@ export function BookingWizard({
           {/* Section C: Wash Package */}
           <div>
             <div className="flex items-center gap-2">
-              <Sparkles className="h-4 w-4 text-brand" aria-hidden="true" />
-              <h2 className="text-base font-bold text-foreground">
-                3. Select Wash Package
-              </h2>
+              <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-brand-soft text-brand">
+                <Sparkles className="h-4 w-4" aria-hidden="true" />
+              </span>
+              <div>
+                <h2 className="text-base font-bold tracking-tight text-foreground">
+                  Select Wash Package
+                </h2>
+                <p className="text-xs text-muted">
+                  Eco-friendly waterless care at your parking bay.
+                </p>
+              </div>
             </div>
 
             <div className="mt-3 grid gap-2.5">

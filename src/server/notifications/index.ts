@@ -3,7 +3,9 @@ export type NotificationEvent =
   | "BOOKING_ASSIGNED"
   | "WASH_STARTED"
   | "WASH_COMPLETED"
-  | "PAYMENT_CONFIRMED";
+  | "PAYMENT_CONFIRMED"
+  | "STAFF_JOB_ALERT"
+  | "ADMIN_BOOKING_ALERT";
 
 export interface NotificationPayload {
   event: NotificationEvent;
@@ -55,6 +57,10 @@ function buildMessageBody(payload: NotificationPayload): string {
       return `${greeting} your car wash (${payload.bookingCode}) is complete!${payload.amountInr ? ` Amount due: ${payload.amountInr}.` : ""}${payload.trackingUrl ? ` View before/after photos: ${payload.trackingUrl}` : ""}`;
     case "PAYMENT_CONFIRMED":
       return `${greeting} payment${payload.amountInr ? ` of ${payload.amountInr}` : ""} for booking ${payload.bookingCode} is confirmed. Thank you for choosing ParkShine!`;
+    case "STAFF_JOB_ALERT":
+      return `Hi ${payload.staffName ?? "Team"}, new job ${payload.bookingCode} assigned to you${locationPart}${payload.scheduledAtIst ? ` for ${payload.scheduledAtIst}` : ""}.${payload.serviceName ? ` Package: ${payload.serviceName}.` : ""}${payload.trackingUrl ? ` Open job: ${payload.trackingUrl}` : ""}`;
+    case "ADMIN_BOOKING_ALERT":
+      return `ParkShine Alert: New booking ${payload.bookingCode}${locationPart}${payload.scheduledAtIst ? ` (${payload.scheduledAtIst})` : ""}. ${payload.staffName ? `Auto-assigned to ${payload.staffName}.` : "Awaiting staff assignment."}${payload.trackingUrl ? ` View: ${payload.trackingUrl}` : ""}`;
   }
 }
 
