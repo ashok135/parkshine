@@ -34,8 +34,23 @@ function createPrismaClient(): PrismaClient {
   });
 }
 
-export const prisma = globalForPrisma.__parkshinePrisma ?? createPrismaClient();
-
-if (process.env.NODE_ENV !== "production") {
-  globalForPrisma.__parkshinePrisma = prisma;
+function getPrismaClient(): PrismaClient {
+  if (globalForPrisma.__parkshinePrisma) {
+    return globalForPrisma.__parkshinePrisma;
+  }
+  const client = createPrismaClient();
+  if (process.env.NODE_ENV !== "production") {
+    globalForPrisma.__parkshinePrisma = client;
+  }
+  return client;
 }
+
+// Lazy proxy prevents build-time crashes during Next.js page-data collection
+// when DATABASE_URL is only injected at runtime.
+export const prisma: PrismaClient = new Proxy({} as PrismaClient, {
+  get(_target, prop, receiver) {
+    const client = getPrismaClient();
+    const value = Reflect.get(client, prop, receiver);
+    return typeof value === "function" ? value.bind(client) : value;
+  },
+});
