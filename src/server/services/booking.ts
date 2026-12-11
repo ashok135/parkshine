@@ -53,6 +53,8 @@ export interface CreateBookingResult {
   childBookings: Booking[];
   accessToken: string | null;
   deduplicated: boolean;
+  locationName?: string;
+  serviceName?: string;
 }
 
 const BOOKING_CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
@@ -500,6 +502,8 @@ export async function createBooking(
             childBookings,
             accessToken: rawAccessToken,
             deduplicated: false,
+            locationName: location.name,
+            serviceName: service.name,
           };
         },
         {

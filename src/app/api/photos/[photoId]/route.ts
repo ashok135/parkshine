@@ -9,6 +9,10 @@ import {
 import { getSessionUser } from "@/server/auth/session";
 import { verifyBookingToken } from "@/server/auth/booking-token";
 import {
+  getCustomerSessionFromRequest,
+  normalizeIndianMobile10,
+} from "@/server/auth/customer-otp";
+import {
   StorageNotFoundError,
   StorageValidationError,
   readPrivatePhoto,
@@ -64,6 +68,11 @@ export async function GET(
             id: true,
             bookingCode: true,
             accessTokenHash: true,
+            customer: {
+              select: {
+                phone: true,
+              },
+            },
             assignment: {
               select: {
                 staffId: true,
@@ -96,6 +105,18 @@ export async function GET(
     if (!authorized) {
       const token = extractCustomerToken(request, photo.booking.bookingCode);
       if (token && verifyBookingToken(token, photo.booking.accessTokenHash)) {
+        authorized = true;
+      }
+    }
+
+    if (!authorized) {
+      const customerSession = await getCustomerSessionFromRequest(request);
+      if (
+        customerSession &&
+        photo.booking.customer?.phone &&
+        normalizeIndianMobile10(photo.booking.customer.phone) ===
+          customerSession.mobile10
+      ) {
         authorized = true;
       }
     }

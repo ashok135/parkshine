@@ -22,6 +22,10 @@ import {
   XCircle,
 } from "lucide-react";
 import { verifyBookingToken } from "@/server/auth/booking-token";
+import {
+  getCustomerSession,
+  normalizeIndianMobile10,
+} from "@/server/auth/customer-otp";
 import { getSessionUser } from "@/server/auth/session";
 import { isDatabaseUnavailableError } from "@/server/db/errors";
 import { BookingStatus, PhotoType, UserRole, prisma } from "@/server/db/prisma";
@@ -143,6 +147,7 @@ async function BookingTrackerContent({
 
   let booking = null;
   let dbUnavailable = false;
+  let loadError = false;
 
   try {
     booking = await prisma.booking.findUnique({
@@ -228,7 +233,8 @@ async function BookingTrackerContent({
     if (isDatabaseUnavailableError(error)) {
       dbUnavailable = true;
     } else {
-      throw error;
+      console.error("[BookingTrackerPage] Failed to load booking:", error);
+      loadError = true;
     }
   }
 
@@ -236,7 +242,7 @@ async function BookingTrackerContent({
     queryToken ? `?token=${encodeURIComponent(queryToken)}` : ""
   }`;
 
-  if (dbUnavailable) {
+  if (dbUnavailable || loadError) {
     return (
       <div className="min-h-dvh flex flex-col bg-background text-foreground">
         <TrackerHeader />
@@ -252,11 +258,23 @@ async function BookingTrackerContent({
               Live Tracking Temporarily Unavailable
             </h1>
             <p className="mt-2 text-sm leading-relaxed text-muted">
-              We couldn&apos;t reach the database to load Bay Pass{" "}
-              <span className="font-mono font-semibold text-foreground">
-                {normalizedCode}
-              </span>
-              . Please verify PostgreSQL is running and try again.
+              {dbUnavailable ? (
+                <>
+                  We couldn&apos;t reach the database to load Bay Pass{" "}
+                  <span className="font-mono font-semibold text-foreground">
+                    {normalizedCode}
+                  </span>
+                  . Please verify PostgreSQL is running and try again.
+                </>
+              ) : (
+                <>
+                  We encountered a temporary error while loading Bay Pass{" "}
+                  <span className="font-mono font-semibold text-foreground">
+                    {normalizedCode}
+                  </span>
+                  . Please try reloading tracking or return home.
+                </>
+              )}
             </p>
             <div className="mt-6 flex flex-col gap-2.5 sm:flex-row sm:justify-center">
               <Link
@@ -264,7 +282,7 @@ async function BookingTrackerContent({
                 className="inline-flex items-center justify-center gap-2 rounded-xl bg-brand px-5 py-3 text-sm font-semibold text-brand-foreground transition-all duration-150 hover:bg-brand-hover active:scale-[0.985]"
               >
                 <RotateCcw className="h-4 w-4" aria-hidden="true" />
-                Retry Lookup
+                Retry Tracking
               </Link>
               <Link
                 href="/"
@@ -329,8 +347,29 @@ async function BookingTrackerContent({
     : false;
 
   let isAuthorized = hasValidToken;
+  if (!isAuthorized && booking.customer.phone) {
+    try {
+      const customerSession = await getCustomerSession();
+      if (
+        customerSession &&
+        normalizeIndianMobile10(booking.customer.phone) ===
+          customerSession.mobile10
+      ) {
+        isAuthorized = true;
+      }
+    } catch (error) {
+      unstable_rethrow(error);
+    }
+  }
   if (!isAuthorized) {
-    const sessionUser = await getSessionUser();
+    let sessionUser = null;
+    try {
+      sessionUser = await getSessionUser();
+    } catch (error) {
+      unstable_rethrow(error);
+      console.error("[BookingTrackerPage] Failed to verify session:", error);
+      sessionUser = null;
+    }
     if (sessionUser) {
       if (sessionUser.role === UserRole.ADMIN) {
         isAuthorized = true;

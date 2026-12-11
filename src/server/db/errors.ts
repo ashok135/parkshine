@@ -8,8 +8,22 @@ const DATABASE_UNAVAILABLE_ERROR_CODES = new Set([
   "P1002",
   "P1003",
   "P1008",
+  "P1011",
   "P1017",
+  "P2024",
+  "P2037",
+  "XX000",
+  "53300",
+  "53400",
+  "08000",
+  "08001",
+  "08003",
+  "08004",
+  "08006",
+  "08007",
+  "08P01",
   "ECONNREFUSED",
+  "ECONNABORTED",
   "ENOTFOUND",
   "ETIMEDOUT",
   "ECONNRESET",
@@ -19,9 +33,20 @@ const DATABASE_UNAVAILABLE_ERROR_CODES = new Set([
   "57P01",
   "57P02",
   "57P03",
-  "08001",
-  "08004",
-  "08006",
+  "ERR_TLS_CERT_ALTNAME_INVALID",
+  "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "SELF_SIGNED_CERT_IN_CHAIN",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+  "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+  "CERT_HAS_EXPIRED",
+]);
+
+const DATABASE_UNAVAILABLE_KINDS = new Set([
+  "TooManyConnections",
+  "DatabaseNotReachable",
+  "ConnectionClosed",
+  "SocketTimeout",
+  "TlsConnectionError",
 ]);
 
 const DATABASE_UNAVAILABLE_MESSAGE_PATTERNS = [
@@ -35,7 +60,39 @@ const DATABASE_UNAVAILABLE_MESSAGE_PATTERNS = [
   "the database system is shutting down",
   "server closed the connection unexpectedly",
   "database_url environment variable is not set",
+  "maxclientsinsessionmode",
+  "max clients reached",
+  "too many clients",
+  "too many connections",
+  "remaining connection slots",
+  "connection ended unexpectedly",
+  "client has encountered a connection error",
+  "query read timeout",
+  "connection timeout",
+  "timed out fetching a new connection",
+  "there was an error establishing an ssl connection",
+  "the server does not support ssl connections",
+  "tls connection",
+  "self-signed certificate",
+  "unable to verify the first certificate",
 ];
+
+function matchesErrorCode(value: unknown): boolean {
+  if (typeof value !== "string") {
+    return false;
+  }
+  return DATABASE_UNAVAILABLE_ERROR_CODES.has(value.trim().toUpperCase());
+}
+
+function matchesErrorMessage(value: unknown): boolean {
+  if (typeof value !== "string") {
+    return false;
+  }
+  const lower = value.toLowerCase();
+  return DATABASE_UNAVAILABLE_MESSAGE_PATTERNS.some((pattern) =>
+    lower.includes(pattern)
+  );
+}
 
 function matchesDatabaseUnavailable(
   error: unknown,
@@ -46,10 +103,7 @@ function matchesDatabaseUnavailable(
   }
 
   if (typeof error === "string") {
-    const lower = error.toLowerCase();
-    return DATABASE_UNAVAILABLE_MESSAGE_PATTERNS.some((pattern) =>
-      lower.includes(pattern)
-    );
+    return matchesErrorMessage(error);
   }
 
   if (typeof error !== "object") {
@@ -63,8 +117,15 @@ function matchesDatabaseUnavailable(
 
   const record = error as {
     name?: unknown;
+    kind?: unknown;
     code?: unknown;
+    originalCode?: unknown;
     message?: unknown;
+    originalMessage?: unknown;
+    reason?: unknown;
+    detail?: unknown;
+    meta?: unknown;
+    driverAdapterError?: unknown;
     cause?: unknown;
     errors?: unknown;
   };
@@ -73,25 +134,44 @@ function matchesDatabaseUnavailable(
     return true;
   }
 
-  if (typeof record.code === "string") {
-    const upperCode = record.code.trim().toUpperCase();
-    if (DATABASE_UNAVAILABLE_ERROR_CODES.has(upperCode)) {
-      return true;
-    }
+  if (
+    typeof record.kind === "string" &&
+    DATABASE_UNAVAILABLE_KINDS.has(record.kind)
+  ) {
+    return true;
   }
 
-  if (typeof record.message === "string") {
-    const lowerMessage = record.message.toLowerCase();
-    if (
-      DATABASE_UNAVAILABLE_MESSAGE_PATTERNS.some((pattern) =>
-        lowerMessage.includes(pattern)
-      )
-    ) {
-      return true;
-    }
+  if (matchesErrorCode(record.code) || matchesErrorCode(record.originalCode)) {
+    return true;
   }
 
-  if (record.cause !== undefined && matchesDatabaseUnavailable(record.cause, visited)) {
+  if (
+    matchesErrorMessage(record.message) ||
+    matchesErrorMessage(record.originalMessage) ||
+    matchesErrorMessage(record.reason) ||
+    matchesErrorMessage(record.detail)
+  ) {
+    return true;
+  }
+
+  if (
+    record.meta !== undefined &&
+    matchesDatabaseUnavailable(record.meta, visited)
+  ) {
+    return true;
+  }
+
+  if (
+    record.driverAdapterError !== undefined &&
+    matchesDatabaseUnavailable(record.driverAdapterError, visited)
+  ) {
+    return true;
+  }
+
+  if (
+    record.cause !== undefined &&
+    matchesDatabaseUnavailable(record.cause, visited)
+  ) {
     return true;
   }
 

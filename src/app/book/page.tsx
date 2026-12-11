@@ -21,8 +21,8 @@ import {
 } from "@/server/services/location";
 import { formatIstDateKey, IST_TIMEZONE } from "@/server/utils/format";
 
-function buildDateOptions(days = 7) {
-  const todayStr = formatIstDateKey(new Date());
+function buildDateOptions(days = 7, now: Date = new Date()) {
+  const todayStr = formatIstDateKey(now);
   const options: Array<{
     dateStr: string;
     label: string;
@@ -106,9 +106,11 @@ async function BookPageContent({
   const params = await searchParams;
   const locationSlug = params.location?.trim() ?? "";
   const serviceSlugOrId = params.service?.trim() || undefined;
+  const now = new Date();
 
   let resolved: ActiveLocationWithDetails | null = null;
   let dbUnavailable = false;
+  let unexpectedError = false;
 
   if (locationSlug) {
     try {
@@ -118,7 +120,8 @@ async function BookPageContent({
       if (isDatabaseUnavailableError(error)) {
         dbUnavailable = true;
       } else {
-        throw error;
+        console.error("[BookPage] Failed to load booking page:", error);
+        unexpectedError = true;
       }
     }
   }
@@ -141,18 +144,24 @@ async function BookPageContent({
         id="main-content"
         className="mx-auto w-full max-w-2xl flex-1 px-4 py-6 sm:py-8"
       >
-        {dbUnavailable ? (
+        {dbUnavailable || unexpectedError ? (
           <div className="rounded-2xl border border-border bg-surface p-7 text-center shadow-card sm:p-8">
             <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-warning-soft text-warning">
-              <Database className="h-6 w-6" aria-hidden="true" />
+              {dbUnavailable ? (
+                <Database className="h-6 w-6" aria-hidden="true" />
+              ) : (
+                <AlertTriangle className="h-6 w-6" aria-hidden="true" />
+              )}
             </div>
             <h1 className="mt-4 text-xl font-bold tracking-tight text-foreground">
-              Booking Service Temporarily Unavailable
+              {dbUnavailable
+                ? "Booking Service Temporarily Unavailable"
+                : "Unable to Load Booking Page"}
             </h1>
             <p className="mt-2 text-sm leading-relaxed text-muted">
-              We cannot reach the live bay scheduling database right now. Please
-              verify PostgreSQL is running and try loading this booking page
-              again.
+              {dbUnavailable
+                ? "We cannot reach the live bay scheduling database right now. Please verify PostgreSQL is running and try loading this booking page again."
+                : "Something interrupted loading this booking location. Please retry your connection or return to the ParkShine home page."}
             </p>
             <div className="mt-6 flex flex-col gap-2.5 sm:flex-row sm:justify-center">
               <Link
@@ -245,9 +254,11 @@ async function BookPageContent({
               isOpen: sch.isOpen,
               openTime: sch.openTime,
               closeTime: sch.closeTime,
+              slotIntervalMinutes: sch.slotIntervalMinutes,
             }))}
             initialServiceSlugOrId={serviceSlugOrId}
-            initialDateOptions={buildDateOptions(7)}
+            initialDateOptions={buildDateOptions(7, now)}
+            serverNowIso={now.toISOString()}
           />
         )}
       </main>

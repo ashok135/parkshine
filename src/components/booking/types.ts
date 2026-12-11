@@ -22,6 +22,7 @@ export interface BookingSchedule {
   isOpen: boolean;
   openTime: string;
   closeTime: string;
+  slotIntervalMinutes: number;
 }
 
 export interface AvailabilitySlot {
@@ -75,15 +76,51 @@ export interface BookingConfirmationData {
   }>;
 }
 
+export interface SavedVehicleOption {
+  id: string;
+  registrationNumber: string;
+  vehicleType: string;
+  make: string;
+  model: string;
+  colour: string;
+}
+
+export interface WashHistoryItem {
+  id: string;
+  bookingCode: string;
+  status: string;
+  scheduledStart: string;
+  scheduledEnd: string;
+  pricePaise: number;
+  serviceName: string;
+  serviceSlug: string;
+  locationName: string;
+  vehicleRegistration: string;
+  vehicleLabel: string;
+  bayLabel: string;
+  photoCount: number;
+}
+
+export interface VerifiedCustomerProfile {
+  mobile: string;
+  customer: {
+    id: string;
+    fullName: string;
+    mobile: string;
+  } | null;
+  vehicles: SavedVehicleOption[];
+  lastParkingBay: {
+    floor: string;
+    bayNumber: string;
+    landmark: string | null;
+  } | null;
+  washHistory: WashHistoryItem[];
+}
+
 export const BOOKING_STEPS = [
-  { id: 1, key: "packages", label: "Packages" },
-  { id: 2, key: "customer", label: "Customer" },
-  { id: 3, key: "vehicle", label: "Vehicle" },
-  { id: 4, key: "parking", label: "Parking" },
-  { id: 5, key: "service", label: "Service" },
-  { id: 6, key: "slot", label: "Date & Slot" },
-  { id: 7, key: "summary", label: "Summary" },
-  { id: 8, key: "confirmation", label: "Confirmation" },
+  { id: 1, key: "phone", label: "Phone & History" },
+  { id: 2, key: "details", label: "Vehicle, Bay & Wash" },
+  { id: 3, key: "slot", label: "Slot & Confirm" },
 ] as const;
 
 export function formatInrClient(paise: number): string {

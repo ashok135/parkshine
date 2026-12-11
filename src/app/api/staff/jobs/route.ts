@@ -22,33 +22,57 @@ export async function GET() {
   try {
     const user = await requireRole([UserRole.STAFF]);
 
-    const assignments = await prisma.staffAssignment.findMany({
-      where: {
-        staffId: user.id,
-      },
-      include: {
-        booking: {
-          include: staffJobInclude,
+    const [activeAssignments, historyAssignments] = await Promise.all([
+      prisma.staffAssignment.findMany({
+        where: {
+          staffId: user.id,
+          booking: {
+            status: {
+              in: [...ACTIVE_STAFF_STATUSES],
+            },
+          },
         },
-      },
-      orderBy: {
-        booking: {
-          scheduledStart: "asc",
+        include: {
+          booking: {
+            include: staffJobInclude,
+          },
         },
-      },
-    });
+        orderBy: {
+          booking: {
+            scheduledStart: "asc",
+          },
+        },
+      }),
+      prisma.staffAssignment.findMany({
+        where: {
+          staffId: user.id,
+          booking: {
+            status: {
+              in: [...HISTORY_STAFF_STATUSES],
+            },
+          },
+        },
+        include: {
+          booking: {
+            include: staffJobInclude,
+          },
+        },
+        orderBy: {
+          booking: {
+            updatedAt: "desc",
+          },
+        },
+        take: 50,
+      }),
+    ]);
 
-    const active = assignments
-      .filter((a) => ACTIVE_STAFF_STATUSES.includes(a.booking.status))
-      .map((a) => serializeStaffJobSummary(a.booking));
+    const active = activeAssignments.map((a) =>
+      serializeStaffJobSummary(a.booking)
+    );
 
-    const history = assignments
-      .filter((a) => HISTORY_STAFF_STATUSES.includes(a.booking.status))
-      .sort(
-        (a, b) =>
-          b.booking.updatedAt.getTime() - a.booking.updatedAt.getTime()
-      )
-      .map((a) => serializeStaffJobSummary(a.booking));
+    const history = historyAssignments.map((a) =>
+      serializeStaffJobSummary(a.booking)
+    );
 
     return NextResponse.json({
       data: {

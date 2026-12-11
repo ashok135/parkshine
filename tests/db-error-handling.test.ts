@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 import { redirect } from "next/navigation";
-import { UserRole } from "../src/generated/prisma/enums";
+import { BookingStatus, UserRole } from "../src/generated/prisma/enums";
 import {
   DATABASE_UNAVAILABLE_CODE,
   DATABASE_UNAVAILABLE_MESSAGE,
@@ -17,6 +17,7 @@ const {
   mockBookingGroupBy,
   mockBookingFindMany,
   mockBookingFindFirst,
+  mockBookingFindUnique,
   mockPaymentAggregate,
   mockServiceFindMany,
   mockStaffAssignmentFindMany,
@@ -29,6 +30,7 @@ const {
   mockBookingGroupBy: vi.fn(),
   mockBookingFindMany: vi.fn(),
   mockBookingFindFirst: vi.fn(),
+  mockBookingFindUnique: vi.fn(),
   mockPaymentAggregate: vi.fn(),
   mockServiceFindMany: vi.fn(),
   mockStaffAssignmentFindMany: vi.fn(),
@@ -77,6 +79,7 @@ vi.mock("@/server/db/prisma", async () => {
         groupBy: mockBookingGroupBy,
         findMany: mockBookingFindMany,
         findFirst: mockBookingFindFirst,
+        findUnique: mockBookingFindUnique,
       },
       payment: {
         aggregate: mockPaymentAggregate,
@@ -92,6 +95,7 @@ import { POST as loginPost } from "@/app/api/auth/login/route";
 import { GET as authMeGet } from "@/app/api/auth/me/route";
 import { GET as locationBySlugGet } from "@/app/api/locations/[slug]/route";
 import { GET as availabilityGet } from "@/app/api/availability/route";
+import { GET as bookingByCodeGet } from "@/app/api/bookings/[code]/route";
 import { GET as adminOverviewGet } from "@/app/api/admin/overview/route";
 import { GET as adminBookingByIdGet } from "@/app/api/admin/bookings/[id]/route";
 import { GET as staffJobsGet } from "@/app/api/staff/jobs/route";
@@ -118,11 +122,27 @@ describe("isDatabaseUnavailableError", () => {
     expect(isDatabaseUnavailableError(nameOnly)).toBe(true);
   });
 
-  it.each(["P1001", "P1002", "P1003", "P1008", "P1017"])(
-    "detects Prisma connection error code %s",
+  it.each([
+    "P1001",
+    "P1002",
+    "P1003",
+    "P1008",
+    "P1011",
+    "P1017",
+    "P2024",
+    "P2037",
+    "XX000",
+    "53300",
+    "53400",
+    "08000",
+    "08003",
+    "08007",
+    "08P01",
+  ])(
+    "detects Prisma / PostgreSQL pooler connection error code %s",
     (code) => {
       const err = makeCodedError(
-        `Prisma error ${code}`,
+        `Database error ${code}`,
         code,
         "PrismaClientKnownRequestError"
       );
@@ -130,13 +150,23 @@ describe("isDatabaseUnavailableError", () => {
     }
   );
 
-  it.each(["ECONNREFUSED", "ENOTFOUND", "ETIMEDOUT", "ECONNRESET", "econnrefused"])(
-    "detects Node network error code %s",
-    (code) => {
-      const err = makeCodedError(`Network failure (${code})`, code);
-      expect(isDatabaseUnavailableError(err)).toBe(true);
-    }
-  );
+  it.each([
+    "ECONNREFUSED",
+    "ECONNABORTED",
+    "ENOTFOUND",
+    "ETIMEDOUT",
+    "ECONNRESET",
+    "econnrefused",
+    "SELF_SIGNED_CERT_IN_CHAIN",
+    "DEPTH_ZERO_SELF_SIGNED_CERT",
+    "ERR_TLS_CERT_ALTNAME_INVALID",
+    "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+    "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+    "CERT_HAS_EXPIRED",
+  ])("detects Node network / TLS error code %s", (code) => {
+    const err = makeCodedError(`Network or TLS failure (${code})`, code);
+    expect(isDatabaseUnavailableError(err)).toBe(true);
+  });
 
   it("detects nested cause chains and AggregateError entries", () => {
     const rootCause = makeCodedError("connect failed", "ECONNREFUSED");
@@ -170,11 +200,95 @@ describe("isDatabaseUnavailableError", () => {
     "connect ECONNREFUSED 127.0.0.1:5432",
     "Can't reach database server at `localhost`:`5432`",
     "DATABASE_URL environment variable is not set",
-  ])("detects pg.Pool / connection failure message: %s", (message) => {
+    "MaxClientsInSessionMode: max clients reached - in Session mode max clients are limited to pool_size",
+    "FATAL: sorry, too many clients already",
+    "too many connections for role",
+    "remaining connection slots are reserved for non-replication superuser connections",
+    "Connection ended unexpectedly",
+    "Client has encountered a connection error and is not queryable",
+    "Query read timeout",
+    "Connection timeout",
+    "Timed out fetching a new connection from the connection pool",
+    "There was an error establishing an SSL connection",
+    "The server does not support SSL connections",
+    "TLS connection failed",
+    "self-signed certificate in certificate chain",
+    "unable to verify the first certificate",
+  ])("detects pg.Pool / pooler / TLS failure message: %s", (message) => {
     expect(isDatabaseUnavailableError(new Error(message))).toBe(true);
   });
 
-  it("returns false for non-connection errors and primitives", () => {
+  it("detects Prisma 7 DriverAdapterError shapes across kind, originalCode, originalMessage, reason, detail, and meta", () => {
+    expect(
+      isDatabaseUnavailableError(
+        Object.assign(new Error("Driver adapter failure"), {
+          name: "DriverAdapterError",
+          kind: "TooManyConnections",
+        })
+      )
+    ).toBe(true);
+
+    expect(
+      isDatabaseUnavailableError(
+        Object.assign(new Error("TLS error"), {
+          name: "DriverAdapterError",
+          kind: "TlsConnectionError",
+        })
+      )
+    ).toBe(true);
+
+    expect(
+      isDatabaseUnavailableError(
+        Object.assign(new Error("Unreachable"), {
+          name: "DriverAdapterError",
+          kind: "DatabaseNotReachable",
+        })
+      )
+    ).toBe(true);
+
+    expect(
+      isDatabaseUnavailableError(
+        Object.assign(new Error("Wrapped driver error"), {
+          name: "PrismaClientKnownRequestError",
+          code: "P2010",
+          meta: {
+            driverAdapterError: {
+              kind: "postgres",
+              originalCode: "XX000",
+              originalMessage:
+                "MaxClientsInSessionMode: max clients reached - in Session mode max clients are limited to pool_size",
+            },
+          },
+        })
+      )
+    ).toBe(true);
+
+    expect(
+      isDatabaseUnavailableError({
+        name: "DriverAdapterError",
+        driverAdapterError: {
+          reason: "Connection timeout while opening socket",
+        },
+      })
+    ).toBe(true);
+
+    expect(
+      isDatabaseUnavailableError({
+        name: "DriverAdapterError",
+        detail: "remaining connection slots are reserved",
+      })
+    ).toBe(true);
+  });
+
+  it("returns false for non-connection errors, non-connection DriverAdapterError, and primitives", () => {
+    expect(
+      isDatabaseUnavailableError({
+        name: "DriverAdapterError",
+        kind: "UniqueConstraintViolation",
+        originalCode: "23505",
+        originalMessage: "duplicate key value violates unique constraint",
+      })
+    ).toBe(false);
     expect(
       isDatabaseUnavailableError(
         makeCodedError(
@@ -336,6 +450,75 @@ describe("API 503 DATABASE_UNAVAILABLE responses", () => {
     });
   });
 
+  it("returns 503 DATABASE_UNAVAILABLE JSON on GET /api/bookings/[code] when DB hits XX000 / DriverAdapterError", async () => {
+    const supabasePoolerErr = Object.assign(
+      new Error("MaxClientsInSessionMode: max clients reached - in Session mode max clients are limited to pool_size"),
+      {
+        name: "PrismaClientKnownRequestError",
+        code: "XX000",
+        meta: {
+          driverAdapterError: {
+            kind: "postgres",
+            originalCode: "XX000",
+            originalMessage:
+              "MaxClientsInSessionMode: max clients reached - in Session mode max clients are limited to pool_size",
+          },
+        },
+      }
+    );
+    mockBookingFindUnique.mockRejectedValueOnce(supabasePoolerErr);
+
+    const res = await bookingByCodeGet(
+      new NextRequest("http://localhost/api/bookings/PS-BHV-4K9M"),
+      { params: Promise.resolve({ code: "PS-BHV-4K9M" }) }
+    );
+
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({
+      error: {
+        code: DATABASE_UNAVAILABLE_CODE,
+        message: DATABASE_UNAVAILABLE_MESSAGE,
+      },
+    });
+  });
+
+  it("returns 503 DATABASE_UNAVAILABLE JSON on GET /api/locations/[slug] and /api/availability on XX000 / DriverAdapterError", async () => {
+    const driverAdapterErr = Object.assign(new Error("Pooler saturated"), {
+      name: "DriverAdapterError",
+      kind: "TooManyConnections",
+      originalCode: "XX000",
+      originalMessage:
+        "MaxClientsInSessionMode: max clients reached - in Session mode max clients are limited to pool_size",
+    });
+
+    mockLocationFindFirst.mockRejectedValueOnce(driverAdapterErr);
+    const locRes = await locationBySlugGet(
+      new NextRequest("http://localhost/api/locations/bhive-brigade"),
+      { params: Promise.resolve({ slug: "bhive-brigade" }) }
+    );
+    expect(locRes.status).toBe(503);
+    expect(await locRes.json()).toEqual({
+      error: {
+        code: DATABASE_UNAVAILABLE_CODE,
+        message: DATABASE_UNAVAILABLE_MESSAGE,
+      },
+    });
+
+    mockLocationFindFirst.mockRejectedValueOnce(driverAdapterErr);
+    const availRes = await availabilityGet(
+      new NextRequest(
+        "http://localhost/api/availability?locationSlug=bhive-brigade&serviceId=svc_1&date=2026-12-14"
+      )
+    );
+    expect(availRes.status).toBe(503);
+    expect(await availRes.json()).toEqual({
+      error: {
+        code: DATABASE_UNAVAILABLE_CODE,
+        message: DATABASE_UNAVAILABLE_MESSAGE,
+      },
+    });
+  });
+
   it("returns 503 DATABASE_UNAVAILABLE JSON on GET /api/staff/jobs when DB is unreachable", async () => {
     mockGetSessionUser.mockResolvedValue({
       id: "staff_1",
@@ -433,5 +616,137 @@ describe("Admin booking lookup regression (/api/admin/bookings/[id])", () => {
       { params: Promise.resolve({ id: "ps-bhv-1001" }) }
     );
     expect(errRes.status).toBe(503);
+  });
+});
+
+describe("Backend query optimization regressions", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("GET /api/staff/jobs splits active (uncapped, scheduledStart asc) and history (take: 50, updatedAt desc) queries", async () => {
+    mockGetSessionUser.mockResolvedValue({
+      id: "staff_1",
+      email: "staff@parkshine.in",
+      name: "Ramesh",
+      role: UserRole.STAFF,
+      locationId: "loc_1",
+    });
+
+    const now = new Date("2026-12-14T04:00:00.000Z");
+    const makeAssignment = (id: string, status: BookingStatus) => ({
+      booking: {
+        id,
+        bookingCode: `PS-BHV-${id}`,
+        status,
+        scheduledStart: now,
+        scheduledEnd: new Date(now.getTime() + 25 * 60_000),
+        pricePaise: 49900,
+        bayLabel: "B1-14",
+        notes: null,
+        assignment: { assignedAt: now },
+        customer: { name: "Aarav", phone: "9876543210" },
+        vehicle: {
+          registrationNumber: "KA01AB1234",
+          make: "Hyundai",
+          model: "i20",
+          color: "White",
+          vehicleType: "HATCHBACK",
+        },
+        location: { id: "loc_1", name: "BHIVE Brigade", address: "Brigade Rd" },
+        parkingBay: null,
+        service: { id: "svc_1", name: "Exterior Express", durationMinutes: 25 },
+        photos: [],
+        payments: [],
+      },
+    });
+
+    mockStaffAssignmentFindMany
+      .mockResolvedValueOnce([makeAssignment("ACT1", BookingStatus.ASSIGNED)])
+      .mockResolvedValueOnce([makeAssignment("HIS1", BookingStatus.COMPLETED)]);
+
+    const res = await staffJobsGet();
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.data.active).toHaveLength(1);
+    expect(body.data.active[0].id).toBe("ACT1");
+    expect(body.data.history).toHaveLength(1);
+    expect(body.data.history[0].id).toBe("HIS1");
+
+    expect(mockStaffAssignmentFindMany).toHaveBeenCalledTimes(2);
+    const [activeCall, historyCall] = mockStaffAssignmentFindMany.mock.calls;
+    expect(activeCall[0]).toMatchObject({
+      where: {
+        staffId: "staff_1",
+        booking: {
+          status: { in: [BookingStatus.ASSIGNED, BookingStatus.IN_PROGRESS] },
+        },
+      },
+      orderBy: { booking: { scheduledStart: "asc" } },
+    });
+    expect(activeCall[0]).not.toHaveProperty("take");
+
+    expect(historyCall[0]).toMatchObject({
+      where: {
+        staffId: "staff_1",
+        booking: {
+          status: {
+            in: [BookingStatus.AWAITING_PAYMENT, BookingStatus.COMPLETED],
+          },
+        },
+      },
+      orderBy: { booking: { updatedAt: "desc" } },
+      take: 50,
+    });
+  });
+
+  it("GET /api/admin/overview uses groupBy by status and sums CANCELLED + REJECTED into cancelledCount", async () => {
+    mockGetSessionUser.mockResolvedValue({
+      id: "admin_1",
+      email: "admin@parkshine.in",
+      name: "Admin",
+      role: UserRole.ADMIN,
+      locationId: "loc_1",
+    });
+
+    mockBookingCount.mockResolvedValueOnce(4).mockResolvedValueOnce(7);
+    mockBookingGroupBy
+      .mockResolvedValueOnce([
+        { status: BookingStatus.COMPLETED, _count: { _all: 12 } },
+        { status: BookingStatus.CANCELLED, _count: { _all: 3 } },
+        { status: BookingStatus.REJECTED, _count: { _all: 2 } },
+        { status: BookingStatus.AWAITING_PAYMENT, _count: { _all: 5 } },
+      ])
+      .mockResolvedValueOnce([
+        { serviceId: "svc_1", _count: { _all: 9 }, _sum: { pricePaise: 449100 } },
+      ]);
+    mockPaymentAggregate
+      .mockResolvedValueOnce({ _sum: { amountPaise: 598800 } })
+      .mockResolvedValueOnce({ _sum: { amountPaise: 149700 } });
+    mockServiceFindMany.mockResolvedValueOnce([
+      { id: "svc_1", name: "Exterior Express", pricePaise: 49900, isActive: true },
+    ]);
+    mockBookingFindMany.mockResolvedValueOnce([]);
+
+    const res = await adminOverviewGet(
+      new NextRequest("http://localhost/api/admin/overview?locationId=loc_1")
+    );
+    expect(res.status).toBe(200);
+    const body = await res.json();
+
+    expect(body.data.completedCount).toBe(12);
+    expect(body.data.cancelledCount).toBe(5);
+    expect(body.data.awaitingPaymentCount).toBe(5);
+    expect(body.data.todayCount).toBe(4);
+    expect(body.data.upcomingCount).toBe(7);
+    expect(body.data.totalRevenuePaise).toBe(598800);
+    expect(body.data.todayRevenuePaise).toBe(149700);
+    expect(mockBookingGroupBy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        by: ["status"],
+        where: { locationId: "loc_1" },
+        _count: { _all: true },
+      })
+    );
   });
 });

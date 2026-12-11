@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import {
   AlertTriangle,
@@ -118,6 +118,8 @@ export function BookingDetail({ bookingId }: { bookingId: string }) {
   const [isDbError, setIsDbError] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
+  const [staffReloadToken, setStaffReloadToken] = useState(0);
+  const staffLoadedRef = useRef(false);
 
   // Assign staff state
   const [selectedStaffId, setSelectedStaffId] = useState("");
@@ -137,19 +139,46 @@ export function BookingDetail({ bookingId }: { bookingId: string }) {
   const [paymentNotes, setPaymentNotes] = useState("");
   const [recordingPayment, setRecordingPayment] = useState(false);
 
-  const applyBookingPayload = useCallback(
-    (b: BookingDetailData, staffItems?: StaffOption[]) => {
-      setBooking(b);
-      setSelectedStaffId(b.assignment?.staff.id ?? "");
-      setAmountRupees((b.pricePaise / 100).toFixed(0));
-      const allowed = NEXT_STATUS_OPTIONS[b.status] ?? [];
-      setNextStatus(allowed[0] ?? "");
-      if (staffItems) {
-        setStaffList(staffItems.filter((s) => s.isActive));
+  const applyBookingPayload = useCallback((b: BookingDetailData) => {
+    setBooking(b);
+    setSelectedStaffId(b.assignment?.staff.id ?? "");
+    setAmountRupees((b.pricePaise / 100).toFixed(0));
+    const allowed = NEXT_STATUS_OPTIONS[b.status] ?? [];
+    setNextStatus(allowed[0] ?? "");
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const controller = new AbortController();
+
+    async function fetchStaff() {
+      try {
+        const staffRes = await fetch("/api/admin/staff", {
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (!staffRes.ok) {
+          return;
+        }
+        const staffJson = await staffRes.json().catch(() => null);
+        if (!cancelled && Array.isArray(staffJson?.data?.staff)) {
+          setStaffList(
+            (staffJson.data.staff as StaffOption[]).filter((s) => s.isActive)
+          );
+          staffLoadedRef.current = true;
+        }
+      } catch {
+        // Retryable via handleRetry when staffLoadedRef.current is false
       }
-    },
-    []
-  );
+    }
+
+    fetchStaff();
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [staffReloadToken]);
 
   useEffect(() => {
     let cancelled = false;
@@ -157,16 +186,10 @@ export function BookingDetail({ bookingId }: { bookingId: string }) {
 
     async function fetchDetail() {
       try {
-        const [bookingRes, staffRes] = await Promise.all([
-          fetch(`/api/admin/bookings/${bookingId}`, {
-            cache: "no-store",
-            signal: controller.signal,
-          }),
-          fetch("/api/admin/staff", {
-            cache: "no-store",
-            signal: controller.signal,
-          }),
-        ]);
+        const bookingRes = await fetch(`/api/admin/bookings/${bookingId}`, {
+          cache: "no-store",
+          signal: controller.signal,
+        });
 
         let bookingJson: {
           data?: { booking?: BookingDetailData };
@@ -191,20 +214,8 @@ export function BookingDetail({ bookingId }: { bookingId: string }) {
           );
         }
 
-        let staffItems: StaffOption[] | undefined;
-        if (staffRes.ok) {
-          try {
-            const staffJson = await staffRes.json();
-            if (staffJson?.data?.staff) {
-              staffItems = staffJson.data.staff;
-            }
-          } catch {
-            staffItems = undefined;
-          }
-        }
-
         if (!cancelled) {
-          applyBookingPayload(bookingJson.data.booking, staffItems);
+          applyBookingPayload(bookingJson.data.booking);
           setError(null);
           setIsDbError(false);
         }
@@ -233,6 +244,9 @@ export function BookingDetail({ bookingId }: { bookingId: string }) {
     setError(null);
     setIsDbError(false);
     setReloadToken((t) => t + 1);
+    if (!staffLoadedRef.current) {
+      setStaffReloadToken((t) => t + 1);
+    }
   }
 
   async function refreshAfterMutation() {

@@ -1,6 +1,7 @@
 import { Suspense } from "react";
 import Link from "next/link";
 import { unstable_rethrow } from "next/navigation";
+import { connection } from "next/server";
 import {
   ArrowRight,
   CalendarClock,
@@ -116,6 +117,8 @@ const WATERLESS_STANDARDS = [
 ];
 
 async function ActivePackagesGrid() {
+  await connection();
+
   let packages: DisplayPackage[] = FALLBACK_PACKAGES;
   let locationName = "BHIVE Brigade";
 

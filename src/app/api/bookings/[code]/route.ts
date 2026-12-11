@@ -7,6 +7,10 @@ import {
   isDatabaseUnavailableError,
 } from "@/server/db/errors";
 import { verifyBookingToken } from "@/server/auth/booking-token";
+import {
+  getCustomerSessionFromRequest,
+  normalizeIndianMobile10,
+} from "@/server/auth/customer-otp";
 import { getSessionUser } from "@/server/auth/session";
 
 function extractBookingToken(
@@ -189,6 +193,18 @@ export async function GET(
       : false;
 
     let isAuthorized = hasValidCustomerToken;
+
+    if (!isAuthorized) {
+      const customerSession = await getCustomerSessionFromRequest(request);
+      if (
+        customerSession &&
+        booking.customer.phone &&
+        normalizeIndianMobile10(booking.customer.phone) ===
+          customerSession.mobile10
+      ) {
+        isAuthorized = true;
+      }
+    }
 
     if (!isAuthorized) {
       const sessionUser = await getSessionUser();

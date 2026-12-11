@@ -13,9 +13,11 @@ export function StepIndicator({
   currentStep,
   onSelectStep,
 }: StepIndicatorProps) {
-  const activeStep = BOOKING_STEPS.find((s) => s.id === currentStep);
-  const progressPercent = Math.round(
-    (currentStep / BOOKING_STEPS.length) * 100
+  const clampedStep = Math.min(currentStep, BOOKING_STEPS.length);
+  const activeStep = BOOKING_STEPS.find((s) => s.id === clampedStep);
+  const progressPercent = Math.min(
+    100,
+    Math.round((clampedStep / BOOKING_STEPS.length) * 100)
   );
   const activeItemRef = useRef<HTMLDivElement | null>(null);
 
@@ -27,14 +29,14 @@ export function StepIndicator({
     });
   }, [currentStep]);
 
-  const canNavigateBack = currentStep < BOOKING_STEPS.length;
+  const canNavigateBack = currentStep <= BOOKING_STEPS.length;
 
   return (
     <div className="rounded-2xl border border-border bg-surface p-4 shadow-card sm:p-5">
       <div className="flex items-center justify-between gap-3">
         <div className="flex items-center gap-2.5">
           <span className="inline-flex items-center rounded-lg bg-brand-soft px-2.5 py-1 text-xs font-bold text-brand tabular-nums">
-            Step {currentStep} of {BOOKING_STEPS.length}
+            Step {clampedStep} of {BOOKING_STEPS.length}
           </span>
           <h1 className="text-base font-bold tracking-tight text-foreground sm:text-lg">
             {activeStep?.label}

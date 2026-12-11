@@ -13,9 +13,11 @@ import {
   Clock,
   Copy,
   ExternalLink,
-  Info,
+  History,
+  KeyRound,
   Loader2,
   MapPin,
+  Phone,
   Repeat,
   RotateCcw,
   ShieldCheck,
@@ -30,6 +32,9 @@ import {
   type BookingLocation,
   type BookingSchedule,
   type BookingService,
+  type SavedVehicleOption,
+  type VerifiedCustomerProfile,
+  type WashHistoryItem,
   formatInrClient,
   normalizeIndianMobileInput,
 } from "./types";
@@ -45,6 +50,36 @@ interface BookingWizardProps {
     dayLabel: string;
     dayOfWeek: number;
   }>;
+  serverNowIso?: string;
+}
+
+const IST_OFFSET_MS = 330 * 60_000;
+
+function parseMinutesSinceMidnight(timeHHmm: string): number | null {
+  const match = /^(\d{2}):(\d{2})$/.exec(timeHHmm.trim());
+  if (!match) return null;
+  const hours = Number(match[1]);
+  const minutes = Number(match[2]);
+  if (hours < 0 || hours > 23 || minutes < 0 || minutes > 59) return null;
+  return hours * 60 + minutes;
+}
+
+function getIstClockInfo(isoString: string): {
+  dateStr: string;
+  minutesSinceMidnight: number;
+} | null {
+  const parsed = new Date(isoString);
+  if (Number.isNaN(parsed.getTime())) return null;
+  const istShifted = new Date(parsed.getTime() + IST_OFFSET_MS);
+  const year = istShifted.getUTCFullYear();
+  const month = String(istShifted.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(istShifted.getUTCDate()).padStart(2, "0");
+  const minutesSinceMidnight =
+    istShifted.getUTCHours() * 60 + istShifted.getUTCMinutes();
+  return {
+    dateStr: `${year}-${month}-${day}`,
+    minutesSinceMidnight,
+  };
 }
 
 const VEHICLE_TYPES = [
@@ -72,12 +107,21 @@ function formatIstDateTimeClient(iso: string): string {
     weekday: "short",
     day: "2-digit",
     month: "short",
-    year: "numeric",
     hour: "2-digit",
     minute: "2-digit",
     hour12: true,
   }).format(date);
 }
+
+const HISTORY_STATUS_STYLES: Record<string, string> = {
+  COMPLETED: "bg-success-soft text-success border-success/25",
+  CONFIRMED: "bg-brand-soft text-brand border-brand/25",
+  ASSIGNED: "bg-brand-soft text-brand border-brand/25",
+  IN_PROGRESS: "bg-accent-soft text-accent border-accent/25",
+  AWAITING_PAYMENT: "bg-warning-soft text-warning border-warning/25",
+  CANCELLED: "bg-danger-soft text-danger border-danger/25",
+  REJECTED: "bg-danger-soft text-danger border-danger/25",
+};
 
 export function BookingWizard({
   location,
@@ -85,31 +129,62 @@ export function BookingWizard({
   schedules,
   initialServiceSlugOrId,
   initialDateOptions,
+  serverNowIso,
 }: BookingWizardProps) {
-  const defaultOpenDate = useMemo(() => {
-    const openDay = initialDateOptions.find((opt) =>
-      schedules.some((s) => s.dayOfWeek === opt.dayOfWeek && s.isOpen)
-    );
-    return openDay?.dateStr ?? initialDateOptions[0]?.dateStr ?? "";
-  }, [initialDateOptions, schedules]);
-
   const initialServiceId = useMemo(() => {
-    const query = initialServiceSlugOrId?.trim().toLowerCase();
-    if (query) {
+    if (initialServiceSlugOrId) {
+      const normalized = initialServiceSlugOrId.trim().toLowerCase();
       const matched = services.find(
-        (s) => s.slug.toLowerCase() === query || s.id.toLowerCase() === query
+        (s) =>
+          s.id === initialServiceSlugOrId ||
+          s.slug.toLowerCase() === normalized
       );
       if (matched) return matched.id;
     }
     return services[0]?.id ?? "";
-  }, [services, initialServiceSlugOrId]);
+  }, [initialServiceSlugOrId, services]);
+
+  const defaultOpenDate = useMemo(() => {
+    const openDates = initialDateOptions.filter((d) => {
+      const sched = schedules.find((s) => s.dayOfWeek === d.dayOfWeek);
+      return sched?.isOpen;
+    });
+    if (openDates.length === 0) {
+      return initialDateOptions[0]?.dateStr ?? "";
+    }
+
+    const istClock = serverNowIso ? getIstClockInfo(serverNowIso) : null;
+    if (istClock && openDates[0]?.dateStr === istClock.dateStr) {
+      const todaySchedule = schedules.find(
+        (s) => s.dayOfWeek === openDates[0].dayOfWeek
+      );
+      const closeMins = todaySchedule
+        ? parseMinutesSinceMidnight(todaySchedule.closeTime)
+        : null;
+      const intervalMins = todaySchedule?.slotIntervalMinutes ?? 30;
+      const selectedDuration =
+        services.find((s) => s.id === initialServiceId)?.durationMinutes ?? 25;
+      const lastPossibleSlotStart =
+        closeMins !== null ? closeMins - Math.max(selectedDuration, intervalMins) : null;
+
+      if (
+        lastPossibleSlotStart !== null &&
+        istClock.minutesSinceMidnight >= lastPossibleSlotStart - 15 &&
+        openDates.length > 1
+      ) {
+        return openDates[1].dateStr;
+      }
+    }
+
+    return openDates[0].dateStr;
+  }, [initialDateOptions, schedules, serverNowIso, services, initialServiceId]);
 
   const [step, setStep] = useState<number>(1);
   const [form, setForm] = useState<BookingFormData>({
     serviceId: initialServiceId,
     fullName: "",
     mobile: "",
-    consent: false,
+    consent: true,
     vehicleRegistration: "",
     vehicleType: "HATCHBACK",
     vehicleMake: "",
@@ -123,386 +198,1102 @@ export function BookingWizard({
     slotLabel: "",
   });
 
-  const [stepError, setStepError] = useState<string | null>(null);
+  // OTP & Customer Profile State
+  const [checkingSession, setCheckingSession] = useState(true);
+  const [phoneVerified, setPhoneVerified] = useState(false);
+  const [otpSent, setOtpSent] = useState(false);
+  const [otpInput, setOtpInput] = useState("");
+  const [challengeToken, setChallengeToken] = useState("");
+  const [devOtpHint, setDevOtpHint] = useState<string | null>(null);
+  const [sendingOtp, setSendingOtp] = useState(false);
+  const [verifyingOtp, setVerifyingOtp] = useState(false);
+  const [customerProfile, setCustomerProfile] =
+    useState<VerifiedCustomerProfile | null>(null);
+  const [selectedVehicleId, setSelectedVehicleId] = useState<string>("new");
+  const [showAllHistory, setShowAllHistory] = useState(false);
+
+  // Availability & Submission State
   const [slots, setSlots] = useState<AvailabilitySlot[]>([]);
-  const [slotsLoading, setSlotsLoading] = useState<boolean>(false);
-  const [loadedSlotsKey, setLoadedSlotsKey] = useState<string | null>(null);
+  const [loadingSlots, setLoadingSlots] = useState(false);
   const [slotsError, setSlotsError] = useState<string | null>(null);
-  const [isDayClosed, setIsDayClosed] = useState<boolean>(false);
-  const [closedReason, setClosedReason] = useState<string | null>(null);
-  const [autoAdvanceNotice, setAutoAdvanceNotice] = useState<string | null>(
-    null
-  );
-  const [slotFetchTrigger, setSlotFetchTrigger] = useState<number>(0);
+  const [slotRefreshTick, setSlotRefreshTick] = useState(0);
 
-  const hasAutoAdvancedDate = useRef<boolean>(false);
-
-  const [submitting, setSubmitting] = useState<boolean>(false);
+  const [stepError, setStepError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
-  const [idempotencyKey, setIdempotencyKey] = useState<string>(() =>
-    generateIdempotencyKey()
-  );
   const [confirmation, setConfirmation] =
     useState<BookingConfirmationData | null>(null);
-  const [copiedLink, setCopiedLink] = useState<boolean>(false);
+  const [copiedCode, setCopiedCode] = useState(false);
+
+  const idempotencyKeyRef = useRef<string>(generateIdempotencyKey());
+  const wizardTopRef = useRef<HTMLDivElement | null>(null);
 
   const selectedService = useMemo(
-    () => services.find((s) => s.id === form.serviceId) ?? null,
+    () => services.find((s) => s.id === form.serviceId) ?? services[0],
     [services, form.serviceId]
   );
 
-  const currentSlotsKey =
-    step === 6 && form.serviceId && form.dateStr
-      ? `${location.id}:${form.serviceId}:${form.dateStr}:${slotFetchTrigger}`
-      : null;
-  const isFetchingSlots =
-    slotsLoading ||
-    (currentSlotsKey !== null && loadedSlotsKey !== currentSlotsKey);
+  function applyVerifiedProfile(profile: VerifiedCustomerProfile) {
+    setCustomerProfile(profile);
+    setPhoneVerified(true);
+    setOtpSent(false);
+    setOtpInput("");
+    setDevOtpHint(null);
 
-  useEffect(() => {
-    if (step !== 6 || !form.serviceId || !form.dateStr) {
-      return;
+    const firstVehicle = profile.vehicles[0];
+    if (firstVehicle) {
+      setSelectedVehicleId(firstVehicle.id);
     }
 
+    setForm((prev) => ({
+      ...prev,
+      mobile: profile.mobile,
+      fullName: prev.fullName.trim() || profile.customer?.fullName || "",
+      ...(firstVehicle && !prev.vehicleRegistration
+        ? {
+            vehicleRegistration: firstVehicle.registrationNumber,
+            vehicleType: (VEHICLE_TYPES.some(
+              (t) => t.value === firstVehicle.vehicleType
+            )
+              ? firstVehicle.vehicleType
+              : "HATCHBACK") as BookingFormData["vehicleType"],
+            vehicleMake: firstVehicle.make,
+            vehicleModel: firstVehicle.model,
+            vehicleColour: firstVehicle.colour,
+          }
+        : {}),
+      ...(profile.lastParkingBay && !prev.bayNumber
+        ? {
+            floor: profile.lastParkingBay.floor || prev.floor,
+            bayNumber: profile.lastParkingBay.bayNumber || prev.bayNumber,
+            landmark: profile.lastParkingBay.landmark ?? prev.landmark,
+          }
+        : {}),
+    }));
+  }
+
+  // Auto-load verified customer session if cookie exists
+  useEffect(() => {
     const controller = new AbortController();
-    let cancelled = false;
-    const activeServiceId = form.serviceId;
-    const activeDateStr = form.dateStr;
-    const fetchKey = `${location.id}:${activeServiceId}:${activeDateStr}:${slotFetchTrigger}`;
-
     (async () => {
-      // Defer state updates past the synchronous effect body to satisfy react-hooks/set-state-in-effect
-      await Promise.resolve();
-      if (cancelled) return;
-
-      setSlotsLoading(true);
-      setSlotsError(null);
-      setIsDayClosed(false);
-      setClosedReason(null);
-
       try {
-        const params = new URLSearchParams({
-          locationSlug: location.slug,
-          serviceId: activeServiceId,
-          date: activeDateStr,
-        });
-        const response = await fetch(`/api/availability?${params.toString()}`, {
-          cache: "no-store",
+        const res = await fetch("/api/customer/me", {
           signal: controller.signal,
         });
-        const payload = await response.json();
-
-        if (cancelled || controller.signal.aborted) return;
-
-        if (!response.ok) {
-          setSlots([]);
-          setSlotsError(
-            payload?.error?.message ?? "Unable to load available slots."
-          );
-          return;
+        if (!res.ok) return;
+        const json = await res.json();
+        if (!controller.signal.aborted && json?.data?.verified) {
+          applyVerifiedProfile(json.data as VerifiedCustomerProfile);
         }
-
-        const data = payload.data;
-        const fetchedSlots: AvailabilitySlot[] = Array.isArray(data.slots)
-          ? data.slots
-          : [];
-        const openSlotExists = fetchedSlots.some((s) => s.available);
-
-        if (
-          !hasAutoAdvancedDate.current &&
-          activeDateStr === defaultOpenDate &&
-          (!data.isOpen || !openSlotExists)
-        ) {
-          const nextOpen = initialDateOptions.find(
-            (opt) =>
-              opt.dateStr > activeDateStr &&
-              schedules.some((s) => s.dayOfWeek === opt.dayOfWeek && s.isOpen)
-          );
-          hasAutoAdvancedDate.current = true;
-          if (nextOpen) {
-            setAutoAdvanceNotice(
-              "No remaining open slots for the first day—showing the next open date."
-            );
-            setForm((prev) => ({
-              ...prev,
-              dateStr: nextOpen.dateStr,
-              slotStartIso: "",
-              slotLabel: "",
-            }));
-            return;
-          }
-        } else {
-          hasAutoAdvancedDate.current = true;
-        }
-
-        setIsDayClosed(!data.isOpen);
-        setClosedReason(data.reason ?? null);
-        setSlots(fetchedSlots);
       } catch (err) {
-        if (
-          cancelled ||
-          controller.signal.aborted ||
-          (err instanceof DOMException && err.name === "AbortError")
-        ) {
-          return;
-        }
-        setSlots([]);
-        setSlotsError("Network error while checking slot availability.");
+        if ((err as { name?: string })?.name === "AbortError") return;
       } finally {
-        if (!cancelled) {
-          setLoadedSlotsKey(fetchKey);
-          setSlotsLoading(false);
+        if (!controller.signal.aborted) {
+          setCheckingSession(false);
         }
       }
     })();
 
-    return () => {
-      cancelled = true;
-      controller.abort();
-    };
-  }, [
-    step,
-    form.serviceId,
-    form.dateStr,
-    location.id,
-    location.slug,
-    defaultOpenDate,
-    initialDateOptions,
-    schedules,
-    slotFetchTrigger,
-  ]);
+    return () => controller.abort();
+  }, []);
+
+  // Fetch available slots when on Step 3
+  useEffect(() => {
+    if (step !== 3 || !form.serviceId || !form.dateStr) return;
+
+    const controller = new AbortController();
+
+    (async () => {
+      setLoadingSlots(true);
+      setSlotsError(null);
+      try {
+        const params = new URLSearchParams({
+          locationSlug: location.slug,
+          serviceId: form.serviceId,
+          date: form.dateStr,
+        });
+        const res = await fetch(`/api/availability?${params.toString()}`, {
+          signal: controller.signal,
+        });
+        const json = await res.json();
+        if (!res.ok) {
+          throw new Error(
+            json?.error?.message ?? "Failed to load available slots."
+          );
+        }
+        const fetchedSlots: AvailabilitySlot[] = json.data?.slots ?? [];
+        setSlots(fetchedSlots);
+        setForm((prev) => {
+          const stillValid = fetchedSlots.find(
+            (s) => s.scheduledStart === prev.slotStartIso && s.available
+          );
+          if (stillValid) return prev;
+          return { ...prev, slotStartIso: "", slotLabel: "" };
+        });
+      } catch (err) {
+        if ((err as { name?: string })?.name === "AbortError") return;
+        setSlotsError(
+          err instanceof Error
+            ? err.message
+            : "Unable to load slots. Please try again."
+        );
+        setSlots([]);
+      } finally {
+        if (!controller.signal.aborted) {
+          setLoadingSlots(false);
+        }
+      }
+    })();
+
+    return () => controller.abort();
+  }, [step, form.serviceId, form.dateStr, location.slug, slotRefreshTick]);
+
+  function scrollToTop() {
+    wizardTopRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
 
   function updateField<K extends keyof BookingFormData>(
     key: K,
     value: BookingFormData[K]
   ) {
-    setForm((prev) => ({ ...prev, [key]: value }));
     setStepError(null);
+    setSubmitError(null);
+    setForm((prev) => ({ ...prev, [key]: value }));
   }
 
-  function validateStep(targetStep: number): string | null {
-    switch (targetStep) {
-      case 1:
-        if (!form.serviceId) return "Please select a wash package to continue.";
-        return null;
-      case 2: {
-        if (form.fullName.trim().length < 2) {
-          return "Please enter your full name.";
-        }
-        const digits = form.mobile.replace(/\D/g, "");
-        if (digits.length < 10 || digits.length > 15) {
-          return "Please enter a valid 10-digit mobile number.";
-        }
-        if (!form.consent) {
-          return "Please accept the consent checkbox to receive booking updates.";
-        }
-        return null;
-      }
-      case 3: {
-        const reg = form.vehicleRegistration.trim().replace(/\s+/g, "");
-        if (reg.length < 4) {
-          return "Please enter a valid vehicle registration number (e.g. KA01AB1234).";
-        }
-        return null;
-      }
-      case 4:
-        if (!form.floor.trim()) {
-          return "Please enter or select your parking floor.";
-        }
-        if (!form.bayNumber.trim()) {
-          return "Please enter your parking bay number.";
-        }
-        return null;
-      case 5:
-        if (!form.serviceId) return "Please confirm a service package.";
-        return null;
-      case 6:
-        if (!form.dateStr) return "Please select a date.";
-        if (!form.slotStartIso) return "Please select an available time slot.";
-        return null;
-      default:
-        return null;
-    }
+  function handleSelectSavedVehicle(v: SavedVehicleOption) {
+    setSelectedVehicleId(v.id);
+    setStepError(null);
+    setForm((prev) => ({
+      ...prev,
+      vehicleRegistration: v.registrationNumber,
+      vehicleType: (VEHICLE_TYPES.some((t) => t.value === v.vehicleType)
+        ? v.vehicleType
+        : "HATCHBACK") as BookingFormData["vehicleType"],
+      vehicleMake: v.make,
+      vehicleModel: v.model,
+      vehicleColour: v.colour,
+    }));
   }
 
-  function handleNext() {
-    const error = validateStep(step);
-    if (error) {
-      setStepError(error);
+  function handleUseNewVehicle() {
+    setSelectedVehicleId("new");
+    setStepError(null);
+    setForm((prev) => ({
+      ...prev,
+      vehicleRegistration: "",
+      vehicleMake: "",
+      vehicleModel: "",
+      vehicleColour: "",
+    }));
+  }
+
+  async function handleSendOtp() {
+    setStepError(null);
+    const mobile10 = normalizeIndianMobileInput(form.mobile);
+    if (!/^[6-9]\d{9}$/.test(mobile10)) {
+      setStepError("Enter a valid 10-digit Indian mobile number.");
       return;
     }
-    setStepError(null);
-    setStep((prev) => Math.min(7, prev + 1));
+
+    setSendingOtp(true);
+    try {
+      const res = await fetch("/api/customer/otp/send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mobile: mobile10 }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        throw new Error(json?.error?.message ?? "Could not send OTP.");
+      }
+      setChallengeToken(json.data.challengeToken);
+      setDevOtpHint(json.data.devOtp ?? null);
+      setOtpSent(true);
+      setOtpInput("");
+    } catch (err) {
+      setStepError(err instanceof Error ? err.message : "Failed to send OTP.");
+    } finally {
+      setSendingOtp(false);
+    }
   }
 
-  function handleBack() {
+  async function handleVerifyOtp() {
     setStepError(null);
-    setSubmitError(null);
-    setStep((prev) => Math.max(1, prev - 1));
+    if (!/^\d{6}$/.test(otpInput.trim())) {
+      setStepError("Enter the 6-digit OTP.");
+      return;
+    }
+    setVerifyingOtp(true);
+    try {
+      const res = await fetch("/api/customer/otp/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mobile: form.mobile,
+          otp: otpInput.trim(),
+          challengeToken,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        throw new Error(json?.error?.message ?? "OTP verification failed.");
+      }
+      applyVerifiedProfile(json.data as VerifiedCustomerProfile);
+    } catch (err) {
+      setStepError(
+        err instanceof Error ? err.message : "Could not verify OTP."
+      );
+    } finally {
+      setVerifyingOtp(false);
+    }
   }
 
-  function handleSelectCompletedStep(targetStep: number) {
-    if (step >= 8 || targetStep >= step || targetStep < 1) return;
-    setStepError(null);
-    setSubmitError(null);
-    setStep(targetStep);
+  async function handleSwitchPhone() {
+    await fetch("/api/customer/logout", { method: "POST" }).catch(() => null);
+    setPhoneVerified(false);
+    setCustomerProfile(null);
+    setOtpSent(false);
+    setOtpInput("");
+    setChallengeToken("");
+    setDevOtpHint(null);
+    setSelectedVehicleId("new");
+    setForm((prev) => ({
+      ...prev,
+      mobile: "",
+      fullName: "",
+      vehicleRegistration: "",
+      vehicleMake: "",
+      vehicleModel: "",
+      vehicleColour: "",
+      bayNumber: "",
+      landmark: "",
+    }));
   }
 
-  async function handleSubmitBooking() {
+  function goToStep(target: number) {
+    setStepError(null);
     setSubmitError(null);
+    setStep(target);
+    scrollToTop();
+  }
+
+  function validateStep1AndProceed() {
+    if (!phoneVerified) {
+      setStepError("Please verify your mobile number with OTP first.");
+      return;
+    }
+    if (form.fullName.trim().length < 2) {
+      setStepError("Please enter your full name (at least 2 characters).");
+      return;
+    }
+    if (!form.consent) {
+      setStepError("Please consent to receive booking & wash notifications.");
+      return;
+    }
+    goToStep(2);
+  }
+
+  function validateStep2AndProceed() {
+    if (form.vehicleRegistration.trim().length < 4) {
+      setStepError(
+        "Enter a valid vehicle registration number (e.g. KA01AB1234)."
+      );
+      return;
+    }
+    if (form.vehicleMake.trim().length < 2) {
+      setStepError("Please enter your vehicle make (e.g. Hyundai, Tata).");
+      return;
+    }
+    if (form.vehicleModel.trim().length < 1) {
+      setStepError("Please enter your vehicle model (e.g. Creta, Nexon).");
+      return;
+    }
+    if (form.vehicleColour.trim().length < 2) {
+      setStepError("Please enter your vehicle colour (e.g. White, Silver).");
+      return;
+    }
+    if (!form.floor.trim()) {
+      setStepError("Please select or enter the parking floor.");
+      return;
+    }
+    if (!form.bayNumber.trim()) {
+      setStepError("Please enter the parking bay number (e.g. B2-14).");
+      return;
+    }
+    if (!form.serviceId) {
+      setStepError("Please select a wash package.");
+      return;
+    }
+    goToStep(3);
+  }
+
+  async function handleConfirmBooking() {
+    if (!form.slotStartIso) {
+      setStepError("Please select an available time slot.");
+      return;
+    }
+
     setSubmitting(true);
+    setSubmitError(null);
 
     try {
-      const response = await fetch("/api/bookings", {
+      const res = await fetch("/api/bookings", {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          locationSlug: location.slug,
+          serviceId: form.serviceId,
           fullName: form.fullName.trim(),
           mobile: form.mobile.trim(),
           consent: form.consent,
           vehicleRegistration: form.vehicleRegistration.trim().toUpperCase(),
           vehicleType: form.vehicleType,
-          vehicleMake: form.vehicleMake.trim() || null,
-          vehicleModel: form.vehicleModel.trim() || null,
-          vehicleColour: form.vehicleColour.trim() || null,
-          floor: form.floor.trim().toUpperCase(),
-          bayNumber: form.bayNumber.trim().toUpperCase(),
-          landmark: form.landmark.trim() || null,
-          serviceId: form.serviceId,
-          locationSlug: location.slug,
+          vehicleMake: form.vehicleMake.trim(),
+          vehicleModel: form.vehicleModel.trim(),
+          vehicleColour: form.vehicleColour.trim(),
+          floor: form.floor.trim(),
+          bayNumber: form.bayNumber.trim(),
+          landmark: form.landmark.trim() || undefined,
           slotStartIso: form.slotStartIso,
-          idempotencyKey,
+          idempotencyKey: idempotencyKeyRef.current,
         }),
       });
 
-      const payload = await response.json();
-
-      if (!response.ok) {
-        if (response.status === 409) {
-          setSubmitError(
-            payload?.error?.message ??
-              "That slot was just booked. Please pick another time slot."
-          );
-          setIdempotencyKey(generateIdempotencyKey());
-          return;
+      const json = await res.json();
+      if (!res.ok) {
+        if (res.status === 409) {
+          idempotencyKeyRef.current = generateIdempotencyKey();
+          setSlotRefreshTick((t) => t + 1);
         }
-        setSubmitError(
-          payload?.error?.message ?? "Unable to confirm booking. Please try again."
+        throw new Error(
+          json?.error?.message ?? "Unable to confirm booking. Please try again."
         );
-        return;
       }
 
-      setConfirmation(payload.data as BookingConfirmationData);
-      setStep(8);
-    } catch {
-      setSubmitError("Network error while confirming booking. Please try again.");
+      setConfirmation(json.data as BookingConfirmationData);
+      scrollToTop();
+    } catch (err) {
+      setSubmitError(
+        err instanceof Error ? err.message : "Booking failed. Please retry."
+      );
     } finally {
       setSubmitting(false);
     }
   }
 
-  const trackingPath = confirmation
-    ? `/booking/${confirmation.bookingCode}${
-        confirmation.accessToken
-          ? `?token=${encodeURIComponent(confirmation.accessToken)}`
-          : ""
-      }`
-    : "";
+  function handleResetForNewBooking() {
+    idempotencyKeyRef.current = generateIdempotencyKey();
+    setConfirmation(null);
+    setSubmitError(null);
+    setStepError(null);
+    setForm((prev) => ({
+      ...prev,
+      slotStartIso: "",
+      slotLabel: "",
+    }));
+    setStep(2);
+    scrollToTop();
+  }
 
-  async function handleCopyTrackingLink() {
-    if (!trackingPath || typeof window === "undefined") return;
-    const fullUrl = `${window.location.origin}${trackingPath}`;
+  async function handleCopyCode(code: string) {
     try {
-      await navigator.clipboard.writeText(fullUrl);
-      setCopiedLink(true);
-      setTimeout(() => setCopiedLink(false), 2500);
+      await navigator.clipboard.writeText(code);
+      setCopiedCode(true);
+      setTimeout(() => setCopiedCode(false), 2000);
     } catch {
       // Clipboard may be unavailable in restricted contexts
     }
   }
 
-  const formattedBayPreview = `${form.floor.trim().toUpperCase() || "FLOOR"} / ${
-    form.bayNumber.trim().toUpperCase() || "BAY"
-  }`;
+  const inputBaseClass =
+    "mt-1.5 w-full rounded-xl border border-border bg-background px-3.5 py-2.5 text-sm text-foreground placeholder:text-muted-light transition-colors focus:border-brand focus:outline-none focus:ring-2 focus:ring-brand/20";
 
-  return (
-    <div className="space-y-5">
-      <StepIndicator
-        currentStep={step}
-        onSelectStep={handleSelectCompletedStep}
-      />
+  // Confirmation View
+  if (confirmation) {
+    const trackerUrl = confirmation.accessToken
+      ? `/booking/${confirmation.bookingCode}?token=${encodeURIComponent(
+          confirmation.accessToken
+        )}`
+      : `/booking/${confirmation.bookingCode}`;
 
-      {/* Main Step Card */}
-      <div className="rounded-2xl border border-border bg-surface p-5 shadow-card sm:p-7">
-        {/* STEP 1: PACKAGES */}
-        {step === 1 && (
-          <div className="space-y-4">
+    return (
+      <div ref={wizardTopRef} className="space-y-4">
+        <div className="rounded-2xl border border-success/30 bg-surface p-5 shadow-card sm:p-7">
+          <div className="flex flex-col items-center text-center">
+            <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-success-soft text-success">
+              <CheckCircle2 className="h-8 w-8" aria-hidden="true" />
+            </div>
+            <h2 className="mt-3 text-xl font-bold tracking-tight text-foreground">
+              Booking Confirmed!
+            </h2>
+            <p className="mt-1 text-sm text-muted">
+              Your wash at {location.name} is scheduled.
+            </p>
+
+            <div className="mt-4 flex items-center gap-2 rounded-xl border border-border bg-surface-muted px-4 py-2.5">
+              <span className="font-mono text-base font-bold tracking-wider text-foreground">
+                {confirmation.bookingCode}
+              </span>
+              <button
+                type="button"
+                onClick={() => handleCopyCode(confirmation.bookingCode)}
+                className="inline-flex items-center gap-1 rounded-lg border border-border bg-surface px-2.5 py-1 text-xs font-semibold text-foreground hover:bg-surface-muted"
+              >
+                <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                {copiedCode ? "Copied" : "Copy"}
+              </button>
+            </div>
+          </div>
+
+          <div className="mt-6 grid gap-3 rounded-xl border border-border bg-background p-4 text-sm sm:grid-cols-2">
             <div>
-              <h2 className="text-lg font-bold tracking-tight text-foreground sm:text-xl">
-                Choose Your Wash Package
-              </h2>
-              <p className="mt-1 text-sm text-muted">
-                All services are performed at your parking bay in{" "}
-                <span className="font-semibold text-foreground">
-                  {location.name}
-                </span>
-                .
+              <p className="text-xs font-medium text-muted">Service</p>
+              <p className="font-semibold text-foreground">
+                {selectedService?.name} ·{" "}
+                {formatInrClient(confirmation.booking.pricePaise)}
               </p>
             </div>
+            <div>
+              <p className="text-xs font-medium text-muted">Scheduled Time</p>
+              <p className="font-semibold text-foreground">
+                {formatIstDateTimeClient(confirmation.booking.scheduledStart)}
+              </p>
+            </div>
+            <div>
+              <p className="text-xs font-medium text-muted">Vehicle</p>
+              <p className="font-semibold text-foreground">
+                {form.vehicleRegistration.toUpperCase()} · {form.vehicleMake}{" "}
+                {form.vehicleModel}
+              </p>
+            </div>
+            <div>
+              <p className="text-xs font-medium text-muted">Parking Bay</p>
+              <p className="font-semibold text-foreground">
+                {confirmation.booking.bayLabel ??
+                  `${form.floor} · ${form.bayNumber}`}
+              </p>
+            </div>
+          </div>
 
-            <div className="space-y-3">
-              {services.map((service) => {
-                const isSelected = form.serviceId === service.id;
+          {confirmation.childBookings.length > 0 && (
+            <div className="mt-4 rounded-xl border border-brand/20 bg-brand-soft/40 p-4">
+              <p className="flex items-center gap-1.5 text-xs font-bold text-brand">
+                <Repeat className="h-3.5 w-3.5" aria-hidden="true" />
+                Monthly Plan Schedule ({confirmation.childBookings.length + 1}{" "}
+                washes)
+              </p>
+              <ul className="mt-2 space-y-1 text-xs text-foreground">
+                {confirmation.childBookings.map((cb) => (
+                  <li key={cb.id} className="flex justify-between">
+                    <span className="font-mono font-semibold">
+                      {cb.bookingCode}
+                    </span>
+                    <span>{formatIstDateTimeClient(cb.scheduledStart)}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          <div className="mt-6 flex flex-col gap-2.5 sm:flex-row">
+            <Link
+              href={trackerUrl}
+              className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl bg-brand px-4 py-3 text-sm font-semibold text-brand-foreground transition-all hover:bg-brand-hover active:scale-[0.985]"
+            >
+              View Status &amp; Photos
+              <ExternalLink className="h-4 w-4" aria-hidden="true" />
+            </Link>
+            <button
+              type="button"
+              onClick={handleResetForNewBooking}
+              className="inline-flex items-center justify-center gap-2 rounded-xl border border-border bg-surface px-4 py-3 text-sm font-semibold text-foreground transition-all hover:bg-surface-muted active:scale-[0.985]"
+            >
+              <RotateCcw className="h-4 w-4" aria-hidden="true" />
+              Book Another Wash
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const visibleHistory: WashHistoryItem[] = showAllHistory
+    ? customerProfile?.washHistory ?? []
+    : (customerProfile?.washHistory ?? []).slice(0, 3);
+
+  return (
+    <div ref={wizardTopRef} className="space-y-4">
+      <StepIndicator
+        currentStep={step}
+        onSelectStep={(target) => {
+          if (target < step) goToStep(target);
+        }}
+      />
+
+      {stepError && (
+        <div
+          role="alert"
+          className="flex items-start gap-2.5 rounded-xl border border-danger/30 bg-danger-soft px-4 py-3 text-sm text-danger"
+        >
+          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>{stepError}</span>
+        </div>
+      )}
+
+      {/* STEP 1: Phone OTP + Wash History + Name */}
+      {step === 1 && (
+        <div className="space-y-4">
+          <div className="rounded-2xl border border-border bg-surface p-5 shadow-card sm:p-6">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 className="text-lg font-bold tracking-tight text-foreground">
+                  {phoneVerified
+                    ? "Verified Mobile & Wash History"
+                    : "Verify Your Mobile Number"}
+                </h2>
+                <p className="mt-1 text-sm text-muted">
+                  {phoneVerified
+                    ? "Your saved vehicles and wash history are ready."
+                    : "Enter your phone number for a quick OTP — no password needed."}
+                </p>
+              </div>
+              {phoneVerified && (
+                <button
+                  type="button"
+                  onClick={handleSwitchPhone}
+                  className="shrink-0 rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs font-semibold text-muted hover:text-foreground"
+                >
+                  Switch
+                </button>
+              )}
+            </div>
+
+            {checkingSession ? (
+              <div className="mt-5 flex items-center gap-2 text-sm text-muted">
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                Checking verified session...
+              </div>
+            ) : !phoneVerified ? (
+              <div className="mt-5 space-y-4">
+                <div>
+                  <label
+                    htmlFor="booking-mobile"
+                    className="block text-sm font-semibold text-foreground"
+                  >
+                    Mobile Number
+                  </label>
+                  <div className="mt-1.5 flex gap-2">
+                    <div className="relative flex-1">
+                      <span className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-sm font-semibold text-muted">
+                        +91
+                      </span>
+                      <input
+                        id="booking-mobile"
+                        type="tel"
+                        inputMode="numeric"
+                        autoComplete="tel"
+                        placeholder="9876543210"
+                        value={form.mobile}
+                        onChange={(e) =>
+                          updateField(
+                            "mobile",
+                            normalizeIndianMobileInput(e.target.value)
+                          )
+                        }
+                        className="w-full rounded-xl border border-border bg-background py-2.5 pl-12 pr-3.5 font-mono text-sm text-foreground placeholder:text-muted-light focus:border-brand focus:outline-none focus:ring-2 focus:ring-brand/20"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      disabled={sendingOtp}
+                      onClick={handleSendOtp}
+                      className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-brand px-4 py-2.5 text-sm font-semibold text-brand-foreground transition-all hover:bg-brand-hover disabled:opacity-60"
+                    >
+                      {sendingOtp ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <Phone className="h-4 w-4" aria-hidden="true" />
+                      )}
+                      {otpSent ? "Resend" : "Send OTP"}
+                    </button>
+                  </div>
+                </div>
+
+                {otpSent && (
+                  <div className="rounded-xl border border-brand/25 bg-brand-soft/40 p-4 space-y-3">
+                    {devOtpHint && (
+                      <div className="flex items-center justify-between rounded-lg border border-brand/25 bg-surface px-3 py-2 text-xs">
+                        <span className="font-medium text-muted">
+                          Dev/Demo OTP (WhatsApp fallback):
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setOtpInput(devOtpHint)}
+                          className="font-mono text-sm font-bold text-brand underline"
+                        >
+                          {devOtpHint} (Tap to fill)
+                        </button>
+                      </div>
+                    )}
+
+                    <div>
+                      <label
+                        htmlFor="booking-otp"
+                        className="block text-sm font-semibold text-foreground"
+                      >
+                        Enter 6-Digit OTP
+                      </label>
+                      <div className="mt-1.5 flex gap-2">
+                        <input
+                          id="booking-otp"
+                          type="text"
+                          inputMode="numeric"
+                          maxLength={6}
+                          placeholder="••••••"
+                          value={otpInput}
+                          onChange={(e) =>
+                            setOtpInput(e.target.value.replace(/\D/g, "").slice(0, 6))
+                          }
+                          className="flex-1 rounded-xl border border-border bg-surface px-3.5 py-2.5 font-mono text-base tracking-[0.35em] text-foreground focus:border-brand focus:outline-none focus:ring-2 focus:ring-brand/20"
+                        />
+                        <button
+                          type="button"
+                          disabled={verifyingOtp}
+                          onClick={handleVerifyOtp}
+                          className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-success px-4 py-2.5 text-sm font-semibold text-white transition-all hover:opacity-95 disabled:opacity-60"
+                        >
+                          {verifyingOtp ? (
+                            <Loader2 className="h-4 w-4 animate-spin" />
+                          ) : (
+                            <KeyRound className="h-4 w-4" aria-hidden="true" />
+                          )}
+                          Verify
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="mt-4 space-y-4">
+                <div className="flex items-center gap-2.5 rounded-xl border border-success/25 bg-success-soft px-3.5 py-2.5 text-sm text-success">
+                  <ShieldCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span className="font-semibold">
+                    Verified +91 {form.mobile}
+                  </span>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="booking-fullname"
+                    className="block text-sm font-semibold text-foreground"
+                  >
+                    Full Name
+                  </label>
+                  <div className="relative">
+                    <User
+                      className="pointer-events-none absolute left-3.5 top-1/2 mt-0.5 h-4 w-4 -translate-y-1/2 text-muted"
+                      aria-hidden="true"
+                    />
+                    <input
+                      id="booking-fullname"
+                      type="text"
+                      autoComplete="name"
+                      placeholder="e.g. Rohan Sharma"
+                      value={form.fullName}
+                      onChange={(e) => updateField("fullName", e.target.value)}
+                      className="mt-1.5 w-full rounded-xl border border-border bg-background py-2.5 pl-10 pr-3.5 text-sm text-foreground placeholder:text-muted-light focus:border-brand focus:outline-none focus:ring-2 focus:ring-brand/20"
+                    />
+                  </div>
+                </div>
+
+                <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-border bg-background p-3 text-xs text-muted">
+                  <input
+                    type="checkbox"
+                    checked={form.consent}
+                    onChange={(e) => updateField("consent", e.target.checked)}
+                    className="mt-0.5 h-4 w-4 rounded border-border text-brand focus:ring-brand"
+                  />
+                  <span>
+                    Send me wash status updates &amp; before/after photo alerts for
+                    my booking.
+                  </span>
+                </label>
+
+                <button
+                  type="button"
+                  onClick={validateStep1AndProceed}
+                  className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-brand px-5 py-3 text-sm font-semibold text-brand-foreground transition-all hover:bg-brand-hover active:scale-[0.985]"
+                >
+                  Continue to Vehicle, Bay &amp; Wash
+                  <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Customer Wash History Card (shown once verified) */}
+          {phoneVerified && (
+            <div className="rounded-2xl border border-border bg-surface p-5 shadow-card sm:p-6">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <History className="h-4 w-4 text-brand" aria-hidden="true" />
+                  <h3 className="text-sm font-bold text-foreground">
+                    Your Wash History
+                  </h3>
+                </div>
+                <span className="rounded-full bg-surface-muted px-2.5 py-0.5 text-xs font-semibold text-muted tabular-nums">
+                  {customerProfile?.washHistory.length ?? 0} total
+                </span>
+              </div>
+
+              {!customerProfile?.washHistory.length ? (
+                <p className="mt-3 text-xs text-muted">
+                  No previous washes on this number yet. Your upcoming washes
+                  and before/after photos will appear here!
+                </p>
+              ) : (
+                <div className="mt-3 space-y-2.5">
+                  {visibleHistory.map((item) => {
+                    const badgeClass =
+                      HISTORY_STATUS_STYLES[item.status] ??
+                      "bg-surface-muted text-foreground border-border";
+                    return (
+                      <Link
+                        key={item.id}
+                        href={`/booking/${item.bookingCode}`}
+                        className="flex items-center justify-between gap-3 rounded-xl border border-border bg-background p-3 transition-colors hover:border-brand/40"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono text-xs font-bold text-foreground">
+                              {item.bookingCode}
+                            </span>
+                            <span
+                              className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${badgeClass}`}
+                            >
+                              {item.status.replaceAll("_", " ")}
+                            </span>
+                          </div>
+                          <p className="mt-1 truncate text-xs font-medium text-foreground">
+                            {item.serviceName} · {item.vehicleRegistration}
+                          </p>
+                          <p className="mt-0.5 text-[11px] text-muted">
+                            {formatIstDateTimeClient(item.scheduledStart)} ·{" "}
+                            {item.bayLabel}
+                          </p>
+                        </div>
+                        <div className="shrink-0 text-right">
+                          <p className="font-mono text-xs font-bold text-foreground">
+                            {formatInrClient(item.pricePaise)}
+                          </p>
+                          <span className="mt-1 inline-flex items-center gap-1 text-[11px] font-semibold text-brand">
+                            {item.photoCount > 0
+                              ? `${item.photoCount} Photos`
+                              : "Details"}
+                            <ExternalLink className="h-3 w-3" />
+                          </span>
+                        </div>
+                      </Link>
+                    );
+                  })}
+
+                  {(customerProfile?.washHistory.length ?? 0) > 3 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAllHistory((v) => !v)}
+                      className="w-full rounded-xl border border-border bg-surface-muted py-2 text-xs font-semibold text-foreground hover:bg-background"
+                    >
+                      {showAllHistory
+                        ? "Show less"
+                        : `View all ${customerProfile.washHistory.length} washes`}
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* STEP 2: Vehicle + Parking + Service (All-in-One) */}
+      {step === 2 && (
+        <div className="rounded-2xl border border-border bg-surface p-5 shadow-card sm:p-6 space-y-6">
+          {/* Section A: Vehicle */}
+          <div>
+            <div className="flex items-center gap-2">
+              <Car className="h-4 w-4 text-brand" aria-hidden="true" />
+              <h2 className="text-base font-bold text-foreground">
+                1. Vehicle Details
+              </h2>
+            </div>
+
+            {customerProfile && customerProfile.vehicles.length > 0 && (
+              <div className="mt-3 flex flex-wrap gap-2">
+                {customerProfile.vehicles.map((v) => {
+                  const active = selectedVehicleId === v.id;
+                  return (
+                    <button
+                      key={v.id}
+                      type="button"
+                      onClick={() => handleSelectSavedVehicle(v)}
+                      className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition-all ${
+                        active
+                          ? "border-brand bg-brand-soft text-brand"
+                          : "border-border bg-background text-foreground hover:border-brand/40"
+                      }`}
+                    >
+                      <span className="font-mono font-bold">
+                        {v.registrationNumber}
+                      </span>
+                      <span className="text-muted">
+                        · {v.make} {v.model}
+                      </span>
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  onClick={handleUseNewVehicle}
+                  className={`rounded-xl border px-3 py-2 text-xs font-semibold ${
+                    selectedVehicleId === "new"
+                      ? "border-brand bg-brand-soft text-brand"
+                      : "border-dashed border-border bg-background text-muted hover:text-foreground"
+                  }`}
+                >
+                  + Different Car
+                </button>
+              </div>
+            )}
+
+            <div className="mt-3 grid gap-3 sm:grid-cols-2">
+              <div>
+                <label
+                  htmlFor="veh-reg"
+                  className="block text-xs font-semibold text-foreground"
+                >
+                  Registration Number
+                </label>
+                <input
+                  id="veh-reg"
+                  type="text"
+                  placeholder="KA01AB1234"
+                  value={form.vehicleRegistration}
+                  onChange={(e) => {
+                    setSelectedVehicleId("new");
+                    updateField(
+                      "vehicleRegistration",
+                      e.target.value.toUpperCase()
+                    );
+                  }}
+                  className={`${inputBaseClass} font-mono uppercase`}
+                />
+              </div>
+              <div>
+                <label
+                  htmlFor="veh-type"
+                  className="block text-xs font-semibold text-foreground"
+                >
+                  Vehicle Type
+                </label>
+                <select
+                  id="veh-type"
+                  value={form.vehicleType}
+                  onChange={(e) =>
+                    updateField(
+                      "vehicleType",
+                      e.target.value as BookingFormData["vehicleType"]
+                    )
+                  }
+                  className={inputBaseClass}
+                >
+                  {VEHICLE_TYPES.map((t) => (
+                    <option key={t.value} value={t.value}>
+                      {t.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label
+                  htmlFor="veh-make"
+                  className="block text-xs font-semibold text-foreground"
+                >
+                  Make
+                </label>
+                <input
+                  id="veh-make"
+                  type="text"
+                  placeholder="Hyundai"
+                  value={form.vehicleMake}
+                  onChange={(e) => updateField("vehicleMake", e.target.value)}
+                  className={inputBaseClass}
+                />
+              </div>
+              <div>
+                <label
+                  htmlFor="veh-model"
+                  className="block text-xs font-semibold text-foreground"
+                >
+                  Model
+                </label>
+                <input
+                  id="veh-model"
+                  type="text"
+                  placeholder="Creta"
+                  value={form.vehicleModel}
+                  onChange={(e) => updateField("vehicleModel", e.target.value)}
+                  className={inputBaseClass}
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label
+                  htmlFor="veh-colour"
+                  className="block text-xs font-semibold text-foreground"
+                >
+                  Colour
+                </label>
+                <input
+                  id="veh-colour"
+                  type="text"
+                  placeholder="White"
+                  value={form.vehicleColour}
+                  onChange={(e) => updateField("vehicleColour", e.target.value)}
+                  className={inputBaseClass}
+                />
+              </div>
+            </div>
+          </div>
+
+          <hr className="border-border" />
+
+          {/* Section B: Parking Bay */}
+          <div>
+            <div className="flex items-center gap-2">
+              <MapPin className="h-4 w-4 text-brand" aria-hidden="true" />
+              <h2 className="text-base font-bold text-foreground">
+                2. Parking Bay at {location.name}
+              </h2>
+            </div>
+
+            <div className="mt-3">
+              <span className="block text-xs font-semibold text-foreground">
+                Parking Floor
+              </span>
+              <div className="mt-1.5 flex flex-wrap gap-1.5">
+                {COMMON_FLOORS.map((fl) => (
+                  <button
+                    key={fl}
+                    type="button"
+                    onClick={() => updateField("floor", fl)}
+                    className={`rounded-lg border px-3 py-1.5 text-xs font-bold transition-colors ${
+                      form.floor === fl
+                        ? "border-brand bg-brand text-brand-foreground"
+                        : "border-border bg-background text-foreground hover:border-brand/40"
+                    }`}
+                  >
+                    {fl}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="mt-3 grid gap-3 sm:grid-cols-2">
+              <div>
+                <label
+                  htmlFor="park-bay"
+                  className="block text-xs font-semibold text-foreground"
+                >
+                  Bay Number
+                </label>
+                <input
+                  id="park-bay"
+                  type="text"
+                  placeholder="e.g. B2-14 or 42"
+                  value={form.bayNumber}
+                  onChange={(e) => updateField("bayNumber", e.target.value)}
+                  className={inputBaseClass}
+                />
+              </div>
+              <div>
+                <label
+                  htmlFor="park-landmark"
+                  className="block text-xs font-semibold text-foreground"
+                >
+                  Landmark (Optional)
+                </label>
+                <input
+                  id="park-landmark"
+                  type="text"
+                  placeholder="Near Lift Lobby B"
+                  value={form.landmark}
+                  onChange={(e) => updateField("landmark", e.target.value)}
+                  className={inputBaseClass}
+                />
+              </div>
+            </div>
+          </div>
+
+          <hr className="border-border" />
+
+          {/* Section C: Wash Package */}
+          <div>
+            <div className="flex items-center gap-2">
+              <Sparkles className="h-4 w-4 text-brand" aria-hidden="true" />
+              <h2 className="text-base font-bold text-foreground">
+                3. Select Wash Package
+              </h2>
+            </div>
+
+            <div className="mt-3 grid gap-2.5">
+              {services.map((svc) => {
+                const isSelected = svc.id === form.serviceId;
                 return (
                   <button
-                    key={service.id}
+                    key={svc.id}
                     type="button"
-                    onClick={() => {
-                      updateField("serviceId", service.id);
-                      updateField("slotStartIso", "");
-                      updateField("slotLabel", "");
-                    }}
-                    className={`w-full rounded-xl border p-4 text-left transition-all duration-150 active:scale-[0.995] ${
+                    onClick={() => updateField("serviceId", svc.id)}
+                    className={`w-full rounded-xl border p-3.5 text-left transition-all ${
                       isSelected
-                        ? "border-brand bg-brand-soft/45 ring-2 ring-brand/20 shadow-xs"
-                        : "border-border bg-surface hover:border-border-strong"
+                        ? "border-brand bg-brand-soft/50 ring-2 ring-brand/20"
+                        : "border-border bg-background hover:border-brand/40"
                     }`}
                   >
                     <div className="flex items-start justify-between gap-3">
-                      <div className="space-y-1.5">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-base font-bold text-foreground">
-                            {service.name}
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="text-sm font-bold text-foreground">
+                            {svc.name}
                           </span>
-                          {service.isRecurringPlan && (
-                            <span className="inline-flex items-center gap-1 rounded-full bg-accent-soft px-2.5 py-0.5 text-[11px] font-bold text-accent">
-                              <Repeat className="h-3 w-3" aria-hidden="true" />
-                              {service.washesPerMonth ?? 4} Washes / Month
+                          <span className="rounded-md bg-surface-muted px-2 py-0.5 text-[11px] font-semibold text-muted">
+                            {svc.durationMinutes} min
+                          </span>
+                          {svc.isRecurringPlan && (
+                            <span className="rounded-md bg-accent-soft px-2 py-0.5 text-[11px] font-semibold text-accent">
+                              {svc.washesPerMonth ?? 4} washes/mo
                             </span>
                           )}
                         </div>
-                        {service.description && (
-                          <p className="text-xs leading-relaxed text-muted sm:text-sm">
-                            {service.description}
+                        {svc.description && (
+                          <p className="mt-1 text-xs text-muted">
+                            {svc.description}
                           </p>
                         )}
-                        <p className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-light tabular-nums">
-                          <Clock className="h-3.5 w-3.5" aria-hidden="true" />
-                          {service.durationMinutes} mins
-                        </p>
                       </div>
-                      <div className="text-right shrink-0">
-                        <p className="text-lg font-extrabold text-brand tabular-nums">
-                          {formatInrClient(service.pricePaise)}
-                        </p>
-                        {isSelected && (
-                          <span className="mt-1.5 inline-flex items-center gap-1 rounded-md bg-brand-soft px-2 py-0.5 text-xs font-semibold text-brand">
-                            <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-                            Selected
-                          </span>
-                        )}
+                      <div className="flex shrink-0 items-center gap-2">
+                        <span className="font-mono text-base font-bold text-foreground">
+                          {formatInrClient(svc.pricePaise)}
+                        </span>
+                        <span
+                          className={`flex h-5 w-5 items-center justify-center rounded-full border ${
+                            isSelected
+                              ? "border-brand bg-brand text-white"
+                              : "border-border bg-surface"
+                          }`}
+                        >
+                          {isSelected && <Check className="h-3 w-3" />}
+                        </span>
                       </div>
                     </div>
                   </button>
@@ -510,801 +1301,227 @@ export function BookingWizard({
               })}
             </div>
           </div>
-        )}
 
-        {/* STEP 2: CUSTOMER */}
-        {step === 2 && (
-          <div className="space-y-4">
-            <div>
-              <h2 className="text-lg font-bold tracking-tight text-foreground sm:text-xl">
-                Your Contact Details
-              </h2>
-              <p className="mt-1 text-sm text-muted">
-                We&apos;ll send your booking code and live photo link here.
-              </p>
-            </div>
-
-            <div className="space-y-4">
-              <div>
-                <label
-                  htmlFor="fullName"
-                  className="block text-sm font-semibold text-foreground"
-                >
-                  Full Name <span className="text-danger">*</span>
-                </label>
-                <div className="relative mt-1.5">
-                  <User
-                    className="pointer-events-none absolute left-3.5 top-3.5 h-4 w-4 text-muted-light"
-                    aria-hidden="true"
-                  />
-                  <input
-                    id="fullName"
-                    type="text"
-                    autoComplete="name"
-                    placeholder="e.g. Aarav Sharma"
-                    value={form.fullName}
-                    onChange={(e) => updateField("fullName", e.target.value)}
-                    className="w-full rounded-xl border border-border bg-surface py-3 pl-10 pr-4 text-sm text-foreground placeholder:text-muted-light focus:border-brand focus:outline-none"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label
-                  htmlFor="mobile"
-                  className="block text-sm font-semibold text-foreground"
-                >
-                  Mobile Number <span className="text-danger">*</span>
-                </label>
-                <div className="mt-1.5 flex rounded-xl border border-border bg-surface focus-within:border-brand">
-                  <span className="flex items-center border-r border-border bg-surface-muted px-3.5 font-mono text-sm font-semibold text-muted rounded-l-xl tabular-nums">
-                    +91
-                  </span>
-                  <input
-                    id="mobile"
-                    type="tel"
-                    inputMode="numeric"
-                    autoComplete="tel-national"
-                    placeholder="9876543210"
-                    value={form.mobile}
-                    onChange={(e) =>
-                      updateField(
-                        "mobile",
-                        normalizeIndianMobileInput(e.target.value)
-                      )
-                    }
-                    className="w-full rounded-r-xl bg-transparent px-3.5 py-3 font-mono text-sm text-foreground placeholder:text-muted-light focus:outline-none tabular-nums"
-                  />
-                </div>
-                <p className="mt-1 text-xs text-muted-light">
-                  Enter your 10-digit mobile number (any pasted +91 or leading 0
-                  is trimmed automatically).
-                </p>
-              </div>
-
-              <label
-                htmlFor="consentCheckbox"
-                className="flex items-start gap-3 rounded-xl border border-border bg-background p-4 cursor-pointer transition-colors hover:border-border-strong"
-              >
-                <input
-                  id="consentCheckbox"
-                  type="checkbox"
-                  checked={form.consent}
-                  onChange={(e) => updateField("consent", e.target.checked)}
-                  className="mt-0.5 h-4 w-4 rounded border-border-strong text-brand focus:ring-brand"
-                />
-                <span className="text-xs leading-relaxed text-muted">
-                  I consent to ParkShine contacting me via WhatsApp/SMS with
-                  booking confirmations, wash progress updates, and verified
-                  before/after photos.
-                </span>
-              </label>
-            </div>
+          <div className="flex gap-2.5 pt-2">
+            <button
+              type="button"
+              onClick={() => goToStep(1)}
+              className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-border bg-surface px-4 py-3 text-sm font-semibold text-foreground hover:bg-surface-muted"
+            >
+              <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+              Back
+            </button>
+            <button
+              type="button"
+              onClick={validateStep2AndProceed}
+              className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl bg-brand px-5 py-3 text-sm font-semibold text-brand-foreground transition-all hover:bg-brand-hover active:scale-[0.985]"
+            >
+              Pick Date &amp; Slot
+              <ArrowRight className="h-4 w-4" aria-hidden="true" />
+            </button>
           </div>
-        )}
+        </div>
+      )}
 
-        {/* STEP 3: VEHICLE */}
-        {step === 3 && (
-          <div className="space-y-4">
+      {/* STEP 3: Date, Slot & Confirm */}
+      {step === 3 && (
+        <div className="space-y-4">
+          <div className="rounded-2xl border border-border bg-surface p-5 shadow-card sm:p-6 space-y-5">
             <div>
-              <h2 className="text-lg font-bold tracking-tight text-foreground sm:text-xl">
-                Vehicle Details
-              </h2>
-              <p className="mt-1 text-sm text-muted">
-                Helps our specialist locate and verify your car in the bay.
-              </p>
-            </div>
-
-            <div className="space-y-4">
-              <div>
-                <label
-                  htmlFor="vehicleRegistration"
-                  className="block text-sm font-semibold text-foreground"
-                >
-                  Registration Number <span className="text-danger">*</span>
-                </label>
-                <div className="relative mt-1.5">
-                  <Car
-                    className="pointer-events-none absolute left-3.5 top-3.5 h-4 w-4 text-muted-light"
-                    aria-hidden="true"
-                  />
-                  <input
-                    id="vehicleRegistration"
-                    type="text"
-                    placeholder="KA01AB1234"
-                    value={form.vehicleRegistration}
-                    onChange={(e) =>
-                      updateField(
-                        "vehicleRegistration",
-                        e.target.value.toUpperCase()
-                      )
-                    }
-                    className="w-full rounded-xl border border-border bg-surface py-3 pl-10 pr-4 font-mono text-sm uppercase tracking-wider text-foreground placeholder:text-muted-light focus:border-brand focus:outline-none"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <p className="block text-sm font-semibold text-foreground">
-                  Vehicle Class
-                </p>
-                <div className="mt-2 grid grid-cols-3 gap-2 sm:grid-cols-5">
-                  {VEHICLE_TYPES.map((vt) => (
-                    <button
-                      key={vt.value}
-                      type="button"
-                      onClick={() => updateField("vehicleType", vt.value)}
-                      className={`rounded-xl border px-3 py-2.5 text-xs font-semibold transition-all duration-150 active:scale-[0.985] ${
-                        form.vehicleType === vt.value
-                          ? "border-brand bg-brand-soft text-brand ring-1 ring-brand/20"
-                          : "border-border bg-surface text-muted hover:border-border-strong"
-                      }`}
-                    >
-                      {vt.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                <div>
-                  <label
-                    htmlFor="vehicleMake"
-                    className="block text-xs font-semibold text-muted"
-                  >
-                    Make (Optional)
-                  </label>
-                  <input
-                    id="vehicleMake"
-                    type="text"
-                    placeholder="e.g. Hyundai"
-                    value={form.vehicleMake}
-                    onChange={(e) => updateField("vehicleMake", e.target.value)}
-                    className="mt-1 w-full rounded-xl border border-border bg-surface px-3.5 py-2.5 text-sm text-foreground placeholder:text-muted-light focus:border-brand focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label
-                    htmlFor="vehicleModel"
-                    className="block text-xs font-semibold text-muted"
-                  >
-                    Model (Optional)
-                  </label>
-                  <input
-                    id="vehicleModel"
-                    type="text"
-                    placeholder="e.g. Creta"
-                    value={form.vehicleModel}
-                    onChange={(e) =>
-                      updateField("vehicleModel", e.target.value)
-                    }
-                    className="mt-1 w-full rounded-xl border border-border bg-surface px-3.5 py-2.5 text-sm text-foreground placeholder:text-muted-light focus:border-brand focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label
-                    htmlFor="vehicleColour"
-                    className="block text-xs font-semibold text-muted"
-                  >
-                    Colour (Optional)
-                  </label>
-                  <input
-                    id="vehicleColour"
-                    type="text"
-                    placeholder="e.g. White"
-                    value={form.vehicleColour}
-                    onChange={(e) =>
-                      updateField("vehicleColour", e.target.value)
-                    }
-                    className="mt-1 w-full rounded-xl border border-border bg-surface px-3.5 py-2.5 text-sm text-foreground placeholder:text-muted-light focus:border-brand focus:outline-none"
-                  />
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* STEP 4: PARKING */}
-        {step === 4 && (
-          <div className="space-y-4">
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <div>
-                <h2 className="text-lg font-bold tracking-tight text-foreground sm:text-xl">
-                  Parking Bay Location
+              <div className="flex items-center gap-2">
+                <Calendar className="h-4 w-4 text-brand" aria-hidden="true" />
+                <h2 className="text-base font-bold text-foreground">
+                  Choose Date &amp; Time Slot
                 </h2>
-                <p className="mt-1 text-sm text-muted">
-                  Tell us where your car is parked at{" "}
-                  <span className="font-semibold text-foreground">
-                    {location.name}
-                  </span>
-                  .
-                </p>
               </div>
-
-              {/* Live Bay-Tag Preview */}
-              <div className="rounded-xl border border-brand/25 bg-brand-soft/60 px-3.5 py-2 text-right">
-                <p className="text-[10px] font-semibold uppercase tracking-wider text-brand">
-                  Bay Tag Preview
-                </p>
-                <p className="mt-0.5 inline-flex items-center gap-1.5 font-mono text-sm font-bold text-foreground">
-                  <MapPin className="h-3.5 w-3.5 text-brand" aria-hidden="true" />
-                  {formattedBayPreview}
-                </p>
-              </div>
-            </div>
-
-            <div className="space-y-4">
-              <div>
-                <label
-                  htmlFor="floor"
-                  className="block text-sm font-semibold text-foreground"
-                >
-                  Parking Floor / Level <span className="text-danger">*</span>
-                </label>
-                <div className="mt-2 flex flex-wrap gap-2">
-                  {COMMON_FLOORS.map((fl) => (
-                    <button
-                      key={fl}
-                      type="button"
-                      onClick={() => updateField("floor", fl)}
-                      className={`rounded-lg border px-3 py-1.5 font-mono text-xs font-bold transition-all duration-150 active:scale-[0.985] ${
-                        form.floor.toUpperCase() === fl
-                          ? "border-brand bg-brand text-brand-foreground shadow-xs"
-                          : "border-border bg-surface text-muted hover:border-border-strong"
-                      }`}
-                    >
-                      {fl}
-                    </button>
-                  ))}
-                </div>
-                <input
-                  id="floor"
-                  type="text"
-                  placeholder="Or type floor (e.g. B1, Ground)"
-                  value={form.floor}
-                  onChange={(e) => updateField("floor", e.target.value)}
-                  className="mt-2.5 w-full rounded-xl border border-border bg-surface px-3.5 py-3 text-sm text-foreground placeholder:text-muted-light focus:border-brand focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <label
-                  htmlFor="bayNumber"
-                  className="block text-sm font-semibold text-foreground"
-                >
-                  Bay / Pillar Number <span className="text-danger">*</span>
-                </label>
-                <input
-                  id="bayNumber"
-                  type="text"
-                  placeholder="e.g. A-14 or P12"
-                  value={form.bayNumber}
-                  onChange={(e) =>
-                    updateField("bayNumber", e.target.value.toUpperCase())
-                  }
-                  className="mt-1.5 w-full rounded-xl border border-border bg-surface px-3.5 py-3 font-mono text-sm uppercase text-foreground placeholder:text-muted-light focus:border-brand focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <label
-                  htmlFor="landmark"
-                  className="block text-sm font-semibold text-foreground"
-                >
-                  Nearby Landmark (Optional)
-                </label>
-                <input
-                  id="landmark"
-                  type="text"
-                  placeholder="e.g. Near Lift Lobby 2, opposite EV charger"
-                  value={form.landmark}
-                  onChange={(e) => updateField("landmark", e.target.value)}
-                  className="mt-1.5 w-full rounded-xl border border-border bg-surface px-3.5 py-3 text-sm text-foreground placeholder:text-muted-light focus:border-brand focus:outline-none"
-                />
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* STEP 5: SERVICE CONFIRMATION */}
-        {step === 5 && (
-          <div className="space-y-4">
-            <div>
-              <h2 className="text-lg font-bold tracking-tight text-foreground sm:text-xl">
-                Confirm Service Details
-              </h2>
-              <p className="mt-1 text-sm text-muted">
-                Verify your selected package before picking a time slot.
+              <p className="mt-1 text-xs text-muted">
+                Operating Mon–Sat, 9:30 AM – 6:30 PM IST at {location.name}.
               </p>
-            </div>
 
-            {selectedService && (
-              <div className="rounded-xl border border-brand/30 bg-brand-soft/40 p-4 space-y-3">
-                <div className="flex items-start justify-between gap-3">
-                  <div>
-                    <p className="text-base font-bold text-foreground">
-                      {selectedService.name}
-                    </p>
-                    <p className="mt-0.5 text-xs text-muted tabular-nums">
-                      Estimated duration: {selectedService.durationMinutes} mins
-                    </p>
-                  </div>
-                  <p className="text-xl font-extrabold text-brand tabular-nums">
-                    {formatInrClient(selectedService.pricePaise)}
-                  </p>
-                </div>
-
-                {selectedService.description && (
-                  <p className="text-sm text-muted">
-                    {selectedService.description}
-                  </p>
-                )}
-
-                {selectedService.isRecurringPlan && (
-                  <div className="rounded-lg border border-accent/25 bg-accent-soft/50 p-3 text-xs text-foreground">
-                    <span className="font-bold text-accent">
-                      Monthly Plan Included:
-                    </span>{" "}
-                    Booking today automatically schedules{" "}
-                    <span className="tabular-nums font-semibold">
-                      {selectedService.washesPerMonth ?? 4}
-                    </span>{" "}
-                    weekly washes at this same weekday &amp; time slot.
-                  </div>
-                )}
-              </div>
-            )}
-
-            <div>
-              <p className="text-xs font-semibold uppercase tracking-wider text-muted-light">
-                Want to switch package?
-              </p>
-              <div className="mt-2 flex flex-wrap gap-2">
-                {services.map((svc) => (
-                  <button
-                    key={svc.id}
-                    type="button"
-                    onClick={() => {
-                      updateField("serviceId", svc.id);
-                      updateField("slotStartIso", "");
-                      updateField("slotLabel", "");
-                    }}
-                    className={`rounded-lg border px-3 py-1.5 text-xs font-semibold transition-all duration-150 active:scale-[0.985] tabular-nums ${
-                      svc.id === form.serviceId
-                        ? "border-brand bg-brand text-brand-foreground"
-                        : "border-border bg-surface text-muted hover:border-border-strong"
-                    }`}
-                  >
-                    {svc.name} ({formatInrClient(svc.pricePaise)})
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* STEP 6: DATE & SLOT */}
-        {step === 6 && (
-          <div className="space-y-4">
-            <div>
-              <h2 className="text-lg font-bold tracking-tight text-foreground sm:text-xl">
-                Pick Date &amp; Time Slot
-              </h2>
-              <p className="mt-1 text-sm text-muted">
-                All slots are shown in India Standard Time (IST).
-              </p>
-            </div>
-
-            {autoAdvanceNotice && (
-              <div className="flex items-start gap-2 rounded-xl border border-brand/25 bg-brand-soft/60 px-3.5 py-2.5 text-xs font-medium text-brand">
-                <Info className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-                <span>{autoAdvanceNotice}</span>
-              </div>
-            )}
-
-            {/* Date selector */}
-            <div>
-              <p className="mb-2 flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-muted-light">
-                <Calendar className="h-3.5 w-3.5" aria-hidden="true" />
-                Select Date
-              </p>
-              <div className="flex gap-2 overflow-x-auto pb-1">
-                {initialDateOptions.map((opt) => {
-                  const isSelected = form.dateStr === opt.dateStr;
-                  const schedule = schedules.find(
-                    (s) => s.dayOfWeek === opt.dayOfWeek
+              <div className="mt-3 flex gap-2 overflow-x-auto pb-1">
+                {initialDateOptions.map((d) => {
+                  const sched = schedules.find(
+                    (s) => s.dayOfWeek === d.dayOfWeek
                   );
-                  const closed = !schedule || !schedule.isOpen;
-
+                  const isOpen = Boolean(sched?.isOpen);
+                  const isSelected = form.dateStr === d.dateStr;
                   return (
                     <button
-                      key={opt.dateStr}
+                      key={d.dateStr}
                       type="button"
-                      onClick={() => {
-                        hasAutoAdvancedDate.current = true;
-                        setAutoAdvanceNotice(null);
-                        updateField("dateStr", opt.dateStr);
-                        updateField("slotStartIso", "");
-                        updateField("slotLabel", "");
-                      }}
-                      className={`flex min-w-[82px] shrink-0 flex-col items-center rounded-xl border px-3 py-2.5 text-center transition-all duration-150 active:scale-[0.985] ${
-                        isSelected
-                          ? "border-brand bg-brand text-brand-foreground shadow-xs"
-                          : closed
-                            ? "border-border bg-surface-muted text-muted-light"
-                            : "border-border bg-surface text-foreground hover:border-border-strong"
+                      disabled={!isOpen}
+                      onClick={() => updateField("dateStr", d.dateStr)}
+                      className={`shrink-0 rounded-xl border px-3.5 py-2 text-center transition-all ${
+                        !isOpen
+                          ? "cursor-not-allowed border-border bg-surface-muted opacity-50"
+                          : isSelected
+                            ? "border-brand bg-brand text-brand-foreground"
+                            : "border-border bg-background text-foreground hover:border-brand/40"
                       }`}
                     >
-                      <span className="text-[11px] font-semibold uppercase">
-                        {opt.dayLabel}
-                      </span>
-                      <span className="mt-0.5 text-sm font-bold tabular-nums">
-                        {opt.label}
-                      </span>
-                      {closed && (
-                        <span className="mt-0.5 text-[10px] font-medium">
-                          Closed
-                        </span>
-                      )}
+                      <div className="text-[11px] font-semibold uppercase">
+                        {d.dayLabel}
+                      </div>
+                      <div className="text-xs font-bold">{d.label}</div>
                     </button>
                   );
                 })}
               </div>
             </div>
 
-            {/* Slots */}
             <div>
-              <p className="mb-2 flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-muted-light">
-                <Clock className="h-3.5 w-3.5" aria-hidden="true" />
-                Available Slots
-              </p>
-
-              {isFetchingSlots ? (
-                <div
-                  className="grid grid-cols-2 gap-2.5 sm:grid-cols-3"
-                  aria-busy="true"
-                  aria-label="Checking live bay availability"
+              <div className="flex items-center justify-between">
+                <span className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                  <Clock className="h-3.5 w-3.5 text-brand" aria-hidden="true" />
+                  Available Slots
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setSlotRefreshTick((t) => t + 1)}
+                  className="text-xs font-semibold text-brand hover:underline"
                 >
-                  {[0, 1, 2, 3, 4, 5].map((idx) => (
+                  Refresh
+                </button>
+              </div>
+
+              {loadingSlots ? (
+                <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3">
+                  {Array.from({ length: 6 }).map((_, idx) => (
                     <div
                       key={idx}
-                      className="rounded-xl border border-border bg-background px-3 py-3 space-y-2"
-                    >
-                      <div className="h-4 w-20 animate-pulse rounded bg-surface-muted" />
-                      <div className="h-3 w-16 animate-pulse rounded bg-surface-muted" />
-                    </div>
+                      className="h-12 animate-pulse rounded-xl bg-surface-muted"
+                    />
                   ))}
                 </div>
               ) : slotsError ? (
-                <div className="flex flex-col gap-3 rounded-xl border border-danger/30 bg-danger-soft p-4 text-sm text-danger sm:flex-row sm:items-center sm:justify-between">
-                  <span>{slotsError}</span>
-                  <button
-                    type="button"
-                    onClick={() => setSlotFetchTrigger((n) => n + 1)}
-                    className="inline-flex items-center gap-1.5 self-start rounded-lg border border-danger/30 bg-surface px-3 py-1.5 text-xs font-semibold text-danger transition-colors hover:bg-danger-soft/50 sm:self-auto"
-                  >
-                    <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                    Retry
-                  </button>
-                </div>
-              ) : isDayClosed ? (
-                <div className="rounded-xl border border-border bg-surface-muted p-4 text-sm text-muted">
-                  {closedReason ??
-                    "Location is closed on this date. Please choose another day."}
+                <div className="mt-3 rounded-xl border border-danger/30 bg-danger-soft p-3 text-xs text-danger">
+                  {slotsError}
                 </div>
               ) : slots.length === 0 ? (
-                <div className="rounded-xl border border-border bg-surface-muted p-4 text-sm text-muted">
-                  No slots configured for this date.
+                <div className="mt-3 rounded-xl border border-border bg-background p-4 text-center text-xs text-muted">
+                  No slots available on this date. Try another day.
                 </div>
               ) : (
-                <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+                <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3">
                   {slots.map((slot) => {
-                    const isSelected = form.slotStartIso === slot.scheduledStart;
+                    const isSelected =
+                      form.slotStartIso === slot.scheduledStart;
                     return (
                       <button
                         key={slot.scheduledStart}
                         type="button"
                         disabled={!slot.available}
                         onClick={() => {
-                          updateField("slotStartIso", slot.scheduledStart);
-                          updateField("slotLabel", slot.label);
+                          setStepError(null);
+                          setSubmitError(null);
+                          setForm((prev) => ({
+                            ...prev,
+                            slotStartIso: slot.scheduledStart,
+                            slotLabel: slot.label,
+                          }));
                         }}
-                        className={`rounded-xl border px-3 py-3 text-left transition-all duration-150 ${
+                        className={`rounded-xl border px-3 py-2.5 text-left transition-all ${
                           !slot.available
-                            ? "cursor-not-allowed border-border bg-surface-muted text-muted-light opacity-65"
+                            ? "cursor-not-allowed border-border bg-surface-muted opacity-45"
                             : isSelected
-                              ? "border-brand bg-brand-soft ring-2 ring-brand/25 text-brand active:scale-[0.985]"
-                              : "border-border bg-surface text-foreground hover:border-brand/50 active:scale-[0.985]"
+                              ? "border-brand bg-brand-soft ring-2 ring-brand/25"
+                              : "border-border bg-background hover:border-brand/40"
                         }`}
                       >
-                        <p className="font-mono text-sm font-bold tabular-nums">
-                          {slot.label}
-                        </p>
-                        <p className="mt-0.5 text-[11px] font-medium text-muted tabular-nums">
+                        <div className="text-xs font-bold text-foreground">
+                          {slot.startTime}
+                        </div>
+                        <div className="text-[11px] text-muted">
                           {slot.available
-                            ? `${slot.remainingCapacity} bay${
-                                slot.remainingCapacity === 1 ? "" : "s"
-                              } left`
-                            : "Unavailable"}
-                        </p>
+                            ? `${slot.remainingCapacity} left`
+                            : "Full"}
+                        </div>
                       </button>
                     );
                   })}
                 </div>
               )}
             </div>
-          </div>
-        )}
 
-        {/* STEP 7: SUMMARY */}
-        {step === 7 && (
-          <div className="space-y-4">
-            <div className="flex flex-wrap items-start justify-between gap-2">
-              <div>
-                <h2 className="text-lg font-bold tracking-tight text-foreground sm:text-xl">
-                  Review &amp; Confirm Booking
-                </h2>
-                <p className="mt-1 text-sm text-muted">
-                  Pay only after your wash is completed via UPI or Cash.
-                </p>
-              </div>
-              {selectedService && (
-                <span className="rounded-lg bg-brand-soft px-3 py-1 font-mono text-sm font-extrabold text-brand tabular-nums">
-                  {formatInrClient(selectedService.pricePaise)}
+            {/* Compact Live Summary */}
+            <div className="rounded-xl border border-border bg-background p-4 space-y-2 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="font-bold text-foreground">
+                  Booking Summary
                 </span>
-              )}
-            </div>
-
-            <div className="divide-y divide-border rounded-xl border border-border bg-background text-sm">
-              <div className="flex items-start justify-between gap-3 p-3.5">
-                <span className="text-muted">Location</span>
-                <span className="text-right font-semibold text-foreground">
-                  {location.name}
-                </span>
-              </div>
-              <div className="flex items-start justify-between gap-3 p-3.5">
-                <span className="text-muted">Package</span>
-                <span className="text-right font-semibold text-foreground tabular-nums">
-                  {selectedService?.name} (
+                <span className="font-mono text-base font-bold text-brand">
                   {selectedService
                     ? formatInrClient(selectedService.pricePaise)
                     : ""}
-                  )
                 </span>
               </div>
-              <div className="flex items-start justify-between gap-3 p-3.5">
-                <span className="text-muted">Date &amp; Time (IST)</span>
-                <span className="text-right font-semibold text-foreground tabular-nums">
-                  {form.slotStartIso
-                    ? formatIstDateTimeClient(form.slotStartIso)
-                    : `${form.dateStr} ${form.slotLabel}`}
-                </span>
+              <div className="grid gap-1.5 text-muted sm:grid-cols-2">
+                <p>
+                  <strong className="text-foreground">Customer:</strong>{" "}
+                  {form.fullName} (+91 {form.mobile})
+                </p>
+                <p>
+                  <strong className="text-foreground">Vehicle:</strong>{" "}
+                  {form.vehicleRegistration} · {form.vehicleMake}{" "}
+                  {form.vehicleModel}
+                </p>
+                <p>
+                  <strong className="text-foreground">Bay:</strong> {form.floor}{" "}
+                  · {form.bayNumber}
+                </p>
+                <p>
+                  <strong className="text-foreground">Package:</strong>{" "}
+                  {selectedService?.name}
+                </p>
               </div>
-              <div className="flex items-start justify-between gap-3 p-3.5">
-                <span className="text-muted">Customer</span>
-                <span className="text-right font-semibold text-foreground tabular-nums">
-                  {form.fullName} · +91 {form.mobile}
-                </span>
-              </div>
-              <div className="flex items-start justify-between gap-3 p-3.5">
-                <span className="text-muted">Vehicle</span>
-                <span className="text-right font-semibold text-foreground">
-                  <span className="font-mono">{form.vehicleRegistration}</span>
-                  {form.vehicleMake || form.vehicleModel || form.vehicleColour
-                    ? ` (${[form.vehicleMake, form.vehicleModel, form.vehicleColour].filter(Boolean).join(" ")})`
-                    : ""}
-                </span>
-              </div>
-              <div className="flex items-start justify-between gap-3 p-3.5">
-                <span className="text-muted">Parking Bay</span>
-                <span className="text-right font-semibold text-foreground">
-                  <span className="font-mono">
-                    {form.floor.toUpperCase()} / {form.bayNumber.toUpperCase()}
-                  </span>
-                  {form.landmark ? ` · ${form.landmark}` : ""}
-                </span>
-              </div>
+              {form.slotLabel && (
+                <p className="text-foreground font-semibold">
+                  Slot: {form.dateStr} · {form.slotLabel}
+                </p>
+              )}
             </div>
 
             {submitError && (
-              <div className="flex items-start gap-2.5 rounded-xl border border-danger/30 bg-danger-soft p-3.5 text-sm text-danger">
-                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-                <div>
-                  <p className="font-semibold">{submitError}</p>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSubmitError(null);
-                      setStep(6);
-                    }}
-                    className="mt-1 text-xs font-bold underline"
-                  >
-                    Change Date / Slot
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* STEP 8: CONFIRMATION */}
-        {step === 8 && confirmation && (
-          <div className="space-y-5">
-            <div className="rounded-2xl border border-success/25 bg-background p-5 text-center shadow-card">
-              <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-success-soft text-success">
-                <CheckCircle2 className="h-7 w-7" aria-hidden="true" />
-              </div>
-
-              <p className="mt-3 text-xs font-bold uppercase tracking-wider text-success">
-                Bay Pass Confirmed
-              </p>
-              <h2 className="mt-1 font-mono text-2xl font-extrabold tracking-tight text-foreground tabular-nums sm:text-3xl">
-                {confirmation.bookingCode}
-              </h2>
-              <p className="mt-1.5 text-sm text-muted tabular-nums">
-                Scheduled for{" "}
-                <span className="font-semibold text-foreground">
-                  {formatIstDateTimeClient(confirmation.booking.scheduledStart)}
-                </span>
-              </p>
-
-              <div className="mt-4 inline-flex flex-wrap items-center justify-center gap-2">
-                {confirmation.booking.bayLabel && (
-                  <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface px-3 py-1 font-mono text-xs font-semibold text-foreground">
-                    <MapPin className="h-3.5 w-3.5 text-brand" aria-hidden="true" />
-                    {location.name} · Bay {confirmation.booking.bayLabel}
-                  </span>
-                )}
-                <span className="inline-flex items-center rounded-full bg-brand-soft px-3 py-1 font-mono text-xs font-bold text-brand tabular-nums">
-                  {formatInrClient(confirmation.booking.pricePaise)} · Pay post-wash
-                </span>
-              </div>
-            </div>
-
-            {confirmation.childBookings.length > 0 && (
-              <div className="rounded-xl border border-border bg-background p-4 text-left">
-                <p className="text-xs font-bold uppercase tracking-wider text-muted-light">
-                  Monthly Plan Upcoming Washes
-                </p>
-                <ul className="mt-2.5 space-y-2 text-xs text-foreground">
-                  {confirmation.childBookings.map((child, idx) => (
-                    <li
-                      key={child.id}
-                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-surface px-3 py-2"
-                    >
-                      <span className="font-mono font-semibold tabular-nums">
-                        Wash #{idx + 2} · {child.bookingCode}
-                      </span>
-                      <span className="text-muted tabular-nums">
-                        {formatIstDateTimeClient(child.scheduledStart)}
-                      </span>
-                    </li>
-                  ))}
-                </ul>
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-xl border border-danger/30 bg-danger-soft px-4 py-3 text-xs text-danger"
+              >
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>{submitError}</span>
               </div>
             )}
 
-            <div className="flex flex-col gap-2.5 sm:flex-row">
-              <Link
-                href={trackingPath}
-                className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl bg-brand px-5 py-3.5 text-sm font-semibold text-brand-foreground shadow-card transition-all duration-150 hover:bg-brand-hover active:scale-[0.985]"
-              >
-                Track Live Status &amp; Photos
-                <ExternalLink className="h-4 w-4" aria-hidden="true" />
-              </Link>
+            <div className="flex gap-2.5">
               <button
                 type="button"
-                onClick={handleCopyTrackingLink}
-                className="inline-flex items-center justify-center gap-2 rounded-xl border border-border bg-surface px-4 py-3.5 text-sm font-semibold text-foreground transition-all duration-150 hover:bg-surface-muted active:scale-[0.985]"
-              >
-                {copiedLink ? (
-                  <>
-                    <Check className="h-4 w-4 text-success" aria-hidden="true" />
-                    Link Copied
-                  </>
-                ) : (
-                  <>
-                    <Copy className="h-4 w-4" aria-hidden="true" />
-                    Copy Pass Link
-                  </>
-                )}
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* Inline Validation Error */}
-        {stepError && step < 8 && (
-          <div
-            role="alert"
-            className="mt-4 flex items-center gap-2 rounded-xl border border-danger/30 bg-danger-soft px-3.5 py-2.5 text-xs font-semibold text-danger"
-          >
-            <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
-            {stepError}
-          </div>
-        )}
-
-        {/* Navigation Buttons */}
-        {step < 8 && (
-          <div className="mt-6 flex items-center justify-between gap-3 border-t border-border pt-4">
-            {step > 1 ? (
-              <button
-                type="button"
-                onClick={handleBack}
-                disabled={submitting}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-border bg-surface px-4 py-3 text-sm font-semibold text-foreground transition-all duration-150 hover:bg-surface-muted active:scale-[0.985] disabled:opacity-50"
+                onClick={() => goToStep(2)}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-border bg-surface px-4 py-3 text-sm font-semibold text-foreground hover:bg-surface-muted"
               >
                 <ArrowLeft className="h-4 w-4" aria-hidden="true" />
                 Back
               </button>
-            ) : (
-              <Link
-                href="/"
-                className="inline-flex items-center gap-1.5 rounded-xl border border-border bg-surface px-4 py-3 text-sm font-semibold text-muted transition-all duration-150 hover:text-foreground active:scale-[0.985]"
-              >
-                <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-                Home
-              </Link>
-            )}
-
-            {step < 7 ? (
               <button
                 type="button"
-                onClick={handleNext}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-brand px-5 py-3 text-sm font-semibold text-brand-foreground shadow-xs transition-all duration-150 hover:bg-brand-hover active:scale-[0.985]"
-              >
-                Continue
-                <ArrowRight className="h-4 w-4" aria-hidden="true" />
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={handleSubmitBooking}
-                disabled={submitting}
-                className="inline-flex items-center gap-2 rounded-xl bg-brand px-6 py-3 text-sm font-semibold text-brand-foreground shadow-card transition-all duration-150 hover:bg-brand-hover active:scale-[0.985] disabled:opacity-60"
+                disabled={submitting || !form.slotStartIso}
+                onClick={handleConfirmBooking}
+                className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl bg-brand px-5 py-3 text-sm font-semibold text-brand-foreground transition-all hover:bg-brand-hover disabled:opacity-50 active:scale-[0.985]"
               >
                 {submitting ? (
                   <>
-                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                    <Loader2 className="h-4 w-4 animate-spin" />
                     Confirming...
                   </>
                 ) : (
                   <>
-                    <ShieldCheck className="h-4 w-4" aria-hidden="true" />
-                    Confirm &amp; Book Wash
+                    Confirm Booking
+                    <Check className="h-4 w-4" aria-hidden="true" />
                   </>
                 )}
               </button>
-            )}
+            </div>
           </div>
-        )}
-      </div>
-
-      {/* Trust Footer */}
-      <div className="flex items-center justify-center gap-2 text-xs text-muted">
-        <Sparkles className="h-3.5 w-3.5 text-brand" aria-hidden="true" />
-        <span>Zero water wastage · Trained ParkShine specialists</span>
-      </div>
+        </div>
+      )}
     </div>
   );
 }

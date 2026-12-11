@@ -18,9 +18,7 @@ export async function GET(request: NextRequest) {
     const [
       todayCount,
       upcomingCount,
-      completedCount,
-      cancelledCount,
-      awaitingPaymentCount,
+      statusGroups,
       paidRevenueAgg,
       todayRevenueAgg,
       serviceGroups,
@@ -47,23 +45,10 @@ export async function GET(request: NextRequest) {
           },
         },
       }),
-      prisma.booking.count({
-        where: {
-          ...bookingLocationFilter,
-          status: BookingStatus.COMPLETED,
-        },
-      }),
-      prisma.booking.count({
-        where: {
-          ...bookingLocationFilter,
-          status: { in: [BookingStatus.CANCELLED, BookingStatus.REJECTED] },
-        },
-      }),
-      prisma.booking.count({
-        where: {
-          ...bookingLocationFilter,
-          status: BookingStatus.AWAITING_PAYMENT,
-        },
+      prisma.booking.groupBy({
+        by: ["status"],
+        where: bookingLocationFilter,
+        _count: { _all: true },
       }),
       prisma.payment.aggregate({
         where: {
@@ -115,6 +100,18 @@ export async function GET(request: NextRequest) {
         },
       }),
     ]);
+
+    const statusCountMap = new Map<BookingStatus, number>();
+    for (const group of statusGroups) {
+      statusCountMap.set(group.status, group._count._all);
+    }
+
+    const completedCount = statusCountMap.get(BookingStatus.COMPLETED) ?? 0;
+    const cancelledCount =
+      (statusCountMap.get(BookingStatus.CANCELLED) ?? 0) +
+      (statusCountMap.get(BookingStatus.REJECTED) ?? 0);
+    const awaitingPaymentCount =
+      statusCountMap.get(BookingStatus.AWAITING_PAYMENT) ?? 0;
 
     const serviceMap = new Map(services.map((s) => [s.id, s]));
     const serviceDistribution = serviceGroups

@@ -124,6 +124,70 @@ describe("availability slot generation", () => {
     // Last slot for 25m duration before 18:30 is 18:00
     expect(res.slots[res.slots.length - 1].startTime).toBe("18:00");
   });
+
+  it("dispatches service, active staff count, and booking overlap queries in parallel after resolving location", async () => {
+    const callOrder: string[] = [];
+
+    let resolveService!: (value: {
+      id: string;
+      durationMinutes: number;
+      isActive: boolean;
+    } | null) => void;
+    let resolveUserCount!: (value: number) => void;
+    let resolveBookings!: (
+      value: Array<{ scheduledStart: Date; scheduledEnd: Date }>
+    ) => void;
+
+    mockServiceFindFirst.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          callOrder.push("service.findFirst:start");
+          resolveService = resolve;
+        })
+    );
+    mockUserCount.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          callOrder.push("user.count:start");
+          resolveUserCount = resolve;
+        })
+    );
+    mockBookingFindMany.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          callOrder.push("booking.findMany:start");
+          resolveBookings = resolve;
+        })
+    );
+
+    const pending = getAvailableSlots("bhive-brigade", "svc_ext", "2026-12-14", {
+      now: parseIstDateTime("2026-12-14", "08:00"),
+    });
+
+    // Wait a microtask so location.findFirst resolves and Promise.all starts all 3 queries.
+    await vi.waitFor(() => {
+      expect(callOrder).toEqual([
+        "service.findFirst:start",
+        "user.count:start",
+        "booking.findMany:start",
+      ]);
+    });
+
+    resolveService({ id: "svc_ext", durationMinutes: 25, isActive: true });
+    resolveUserCount(2);
+    resolveBookings([]);
+
+    const res = await pending;
+    expect(res.isOpen).toBe(true);
+    expect(res.effectiveCapacity).toBe(2);
+    expect(res.slots.length).toBeGreaterThan(0);
+
+    // Also preserves missing-service error after parallel fetch.
+    mockServiceFindFirst.mockResolvedValueOnce(null);
+    await expect(
+      getAvailableSlots("bhive-brigade", "missing_svc", "2026-12-14")
+    ).rejects.toThrow('Active service "missing_svc" not found for location');
+  });
 });
 
 describe("private photo storage validation", () => {

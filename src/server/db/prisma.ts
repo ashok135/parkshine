@@ -9,24 +9,45 @@ const globalForPrisma = globalThis as typeof globalThis & {
   __parkshinePrisma?: PrismaClient;
 };
 
+function getPoolMax(): number {
+  const raw = process.env.DB_POOL_MAX?.trim();
+  if (raw) {
+    const parsed = Number(raw);
+    if (Number.isInteger(parsed) && parsed > 0) {
+      return parsed;
+    }
+  }
+  return process.env.VERCEL || process.env.NODE_ENV === "production" ? 2 : 5;
+}
+
+function createPool(connectionString: string): Pool {
+  if (globalForPrisma.__parkshinePool) {
+    return globalForPrisma.__parkshinePool;
+  }
+
+  const pool = new Pool({
+    connectionString,
+    max: getPoolMax(),
+    connectionTimeoutMillis: 10_000,
+    idleTimeoutMillis: 10_000,
+    allowExitOnIdle: true,
+  });
+
+  pool.on("error", (err) => {
+    console.error("[ParkShine:PgPool] Idle client error:", err);
+  });
+
+  globalForPrisma.__parkshinePool = pool;
+  return pool;
+}
+
 function createPrismaClient(): PrismaClient {
   const connectionString = process.env.DATABASE_URL;
   if (!connectionString) {
     throw new Error("DATABASE_URL environment variable is not set");
   }
 
-  const pool =
-    globalForPrisma.__parkshinePool ??
-    new Pool({
-      connectionString,
-      max: 10,
-      connectionTimeoutMillis: 5_000,
-      idleTimeoutMillis: 30_000,
-    });
-  if (process.env.NODE_ENV !== "production") {
-    globalForPrisma.__parkshinePool = pool;
-  }
-
+  const pool = createPool(connectionString);
   const adapter = new PrismaPg(pool);
   return new PrismaClient({
     adapter,
@@ -39,9 +60,7 @@ function getPrismaClient(): PrismaClient {
     return globalForPrisma.__parkshinePrisma;
   }
   const client = createPrismaClient();
-  if (process.env.NODE_ENV !== "production") {
-    globalForPrisma.__parkshinePrisma = client;
-  }
+  globalForPrisma.__parkshinePrisma = client;
   return client;
 }
 

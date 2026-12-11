@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { prisma } from "@/server/db/prisma";
 import { logAudit } from "@/server/services/audit";
+import { invalidateLocationCache } from "@/server/services/location";
 import {
   apiError,
   getClientIp,
@@ -146,6 +147,8 @@ export async function PATCH(request: NextRequest) {
         return results;
       });
 
+      invalidateLocationCache();
+
       return NextResponse.json({ data: { schedules: updatedSchedules } });
     }
 
@@ -202,6 +205,8 @@ export async function PATCH(request: NextRequest) {
 
       return schedule;
     });
+
+    invalidateLocationCache();
 
     return NextResponse.json({ data: { schedule: updated } });
   } catch (error) {

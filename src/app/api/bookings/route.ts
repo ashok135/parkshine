@@ -176,16 +176,27 @@ export async function POST(request: NextRequest) {
     });
 
     if (!result.deduplicated) {
-      const [location, service] = await Promise.all([
-        prisma.location.findUnique({
-          where: { id: result.booking.locationId },
-          select: { name: true },
-        }),
-        prisma.service.findUnique({
-          where: { id: result.booking.serviceId },
-          select: { name: true },
-        }),
-      ]);
+      let locationName = result.locationName;
+      let serviceName = result.serviceName;
+
+      if (locationName == null || serviceName == null) {
+        const [location, service] = await Promise.all([
+          locationName == null
+            ? prisma.location.findUnique({
+                where: { id: result.booking.locationId },
+                select: { name: true },
+              })
+            : Promise.resolve(null),
+          serviceName == null
+            ? prisma.service.findUnique({
+                where: { id: result.booking.serviceId },
+                select: { name: true },
+              })
+            : Promise.resolve(null),
+        ]);
+        locationName = locationName ?? location?.name;
+        serviceName = serviceName ?? service?.name;
+      }
 
       const trackingUrl = `${request.nextUrl.origin}/booking/${result.booking.bookingCode}${
         result.accessToken
@@ -198,8 +209,8 @@ export async function POST(request: NextRequest) {
         recipientPhone: data.mobile,
         customerName: data.fullName,
         bookingCode: result.booking.bookingCode,
-        locationName: location?.name,
-        serviceName: service?.name,
+        locationName,
+        serviceName,
         scheduledAtIst: formatIstDateTime(result.booking.scheduledStart),
         amountInr: formatInrFromPaise(result.booking.pricePaise),
         trackingUrl,

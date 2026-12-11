@@ -156,18 +156,6 @@ export async function getAvailableSlots(
     throw new Error(`Active location not found for slug "${locationSlug}"`);
   }
 
-  const service = await prisma.service.findFirst({
-    where: {
-      id: serviceId,
-      organizationId: location.organizationId,
-      isActive: true,
-    },
-  });
-
-  if (!service) {
-    throw new Error(`Active service "${serviceId}" not found for location`);
-  }
-
   const dayOfWeek = getIstDayOfWeek(dateStr);
   const schedule = location.schedules.find((s) => s.dayOfWeek === dayOfWeek);
 
@@ -184,39 +172,51 @@ export async function getAvailableSlots(
     };
   }
 
-  const activeStaffCount = await prisma.user.count({
-    where: {
-      locationId: location.id,
-      role: UserRole.STAFF,
-      isActive: true,
-    },
-  });
-
-  const effectiveCapacity = Math.min(
-    schedule.maxConcurrentBookings,
-    activeStaffCount
-  );
-
   const openMinutes = parseMinutesSinceMidnight(schedule.openTime);
   const closeMinutes = parseMinutesSinceMidnight(schedule.closeTime);
   const dayStart = parseIstDateTime(dateStr, schedule.openTime);
   const dayEnd = parseIstDateTime(dateStr, schedule.closeTime);
   const bufferMs = schedule.bufferMinutes * 60_000;
 
-  const existingBookings = await prisma.booking.findMany({
-    where: {
-      locationId: location.id,
-      status: {
-        notIn: [BookingStatus.CANCELLED, BookingStatus.REJECTED],
+  const [service, activeStaffCount, existingBookings] = await Promise.all([
+    prisma.service.findFirst({
+      where: {
+        id: serviceId,
+        organizationId: location.organizationId,
+        isActive: true,
       },
-      scheduledStart: { lt: dayEnd },
-      scheduledEnd: { gt: new Date(dayStart.getTime() - bufferMs) },
-    },
-    select: {
-      scheduledStart: true,
-      scheduledEnd: true,
-    },
-  });
+    }),
+    prisma.user.count({
+      where: {
+        locationId: location.id,
+        role: UserRole.STAFF,
+        isActive: true,
+      },
+    }),
+    prisma.booking.findMany({
+      where: {
+        locationId: location.id,
+        status: {
+          notIn: [BookingStatus.CANCELLED, BookingStatus.REJECTED],
+        },
+        scheduledStart: { lt: dayEnd },
+        scheduledEnd: { gt: new Date(dayStart.getTime() - bufferMs) },
+      },
+      select: {
+        scheduledStart: true,
+        scheduledEnd: true,
+      },
+    }),
+  ]);
+
+  if (!service) {
+    throw new Error(`Active service "${serviceId}" not found for location`);
+  }
+
+  const effectiveCapacity = Math.min(
+    schedule.maxConcurrentBookings,
+    activeStaffCount
+  );
 
   const now = options?.now ?? new Date();
   const slots: TimeSlot[] = [];
